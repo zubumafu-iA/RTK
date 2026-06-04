@@ -85,6 +85,7 @@ RTK_COMMANDS=(
     "prisma"
     "gh"
     "vitest"
+    "ctest"
     "pnpm"
     "ruff"
     "pytest"
