@@ -60,9 +60,10 @@ lazy_static! {
         Regex::new(&format!(r#"^(?:sudo\s+|env\s+|{}\s+)+"#, env_assign)).unwrap()
     };
     // Git global options that appear before the subcommand: -C <path>, -c <key=val>,
-    // --git-dir <dir>, --work-tree <dir>, and flag-only options (#163)
+    // --git-dir <dir>, --work-tree <dir>, and flag-only options (#163).
+    // Value-taking options accept quoted values because git allows paths with spaces.
     static ref GIT_GLOBAL_OPT: Regex =
-        Regex::new(r"^(?:(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager|--no-optional-locks|--bare|--literal-pathspecs)\s+)+").unwrap();
+        Regex::new(r#"^(?:(?:-C\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)|-c\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)|--git-dir(?:=(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)|\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+))|--work-tree(?:=(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)|\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+))|--no-pager|--no-optional-locks|--bare|--literal-pathspecs)\s+)+"#).unwrap();
     // Issue #1362: each capture expects a SINGLE file argument (`\S+$`). Multi-file
     // invocations like `head -3 a b c` fail to match so the segment is passed through
     // to the native `head`/`tail` binary — which already handles multi-file with
@@ -3467,6 +3468,19 @@ mod tests {
     }
 
     #[test]
+    fn test_classify_git_with_quoted_dash_c_path() {
+        assert_eq!(
+            classify_command(r#"git -C "/tmp/work tree" status"#),
+            Classification::Supported {
+                rtk_equivalent: "rtk git",
+                category: "Git",
+                estimated_savings_pct: 70.0,
+                status: RtkStatus::Existing,
+            }
+        );
+    }
+
+    #[test]
     fn test_classify_git_no_pager_log() {
         assert_eq!(
             classify_command("git --no-pager log -5"),
@@ -3501,6 +3515,14 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_git_quoted_dash_c() {
+        assert_eq!(
+            rewrite_command_no_prefixes(r#"git -C "/tmp/work tree" status"#, &[]),
+            Some(r#"rtk git -C "/tmp/work tree" status"#.to_string())
+        );
+    }
+
+    #[test]
     fn test_rewrite_git_no_pager() {
         assert_eq!(
             rewrite_command_no_prefixes("git --no-pager log -5", &[]),
@@ -3511,6 +3533,10 @@ mod tests {
     #[test]
     fn test_strip_git_global_opts_helper() {
         assert_eq!(strip_git_global_opts("git -C /tmp status"), "git status");
+        assert_eq!(
+            strip_git_global_opts(r#"git -C "/tmp/work tree" status"#),
+            "git status"
+        );
         assert_eq!(strip_git_global_opts("git --no-pager log"), "git log");
         assert_eq!(strip_git_global_opts("git status"), "git status");
         assert_eq!(strip_git_global_opts("cargo test"), "cargo test");
