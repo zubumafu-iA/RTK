@@ -1658,11 +1658,12 @@ mod tests {
         // long enough that a busy_timeout of 0 fails immediately.
         const LOCK_HOLD_MS: u64 = 300;
 
-        // Isolated DB file (no RTK_DB_PATH env mutation, so this can't race the
-        // other tracking tests that use the default DB under `cargo test --all`).
+        // Isolated temp dir (auto-removed on drop, no RTK_DB_PATH env mutation) so
+        // this can't race the other tracking tests that use the default DB under
+        // `cargo test --all`.
         let pid = std::process::id();
-        let db_path = std::env::temp_dir().join(format!("rtk_busy_timeout_{}.db", pid));
-        let _ = std::fs::remove_file(&db_path);
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let db_path = dir.path().join("busy_timeout.db");
 
         // Connection carrying the busy_timeout pragma (the fix), at the isolated path.
         let tracker = Tracker::open_at_path(&db_path).expect("tracker open must succeed");
@@ -1690,7 +1691,8 @@ mod tests {
         let result = tracker.record("git status", &cmd, 100, 20, 5);
 
         blocker.join().expect("blocker thread must finish");
-        let _ = std::fs::remove_file(&db_path);
+        // `dir` is dropped at end of scope, removing the temp DB (no explicit
+        // fs::remove_file — keeps the filesystem-deletion lint clean).
 
         result.expect("record must wait for the concurrent lock and succeed (busy_timeout)");
     }
