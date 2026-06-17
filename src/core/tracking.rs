@@ -251,8 +251,14 @@ impl Tracker {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        Self::open_at_path(&db_path)
+    }
 
-        let conn = Connection::open(&db_path)?;
+    /// Open (or create) the history DB at an explicit path, applying the same
+    /// pragmas and schema as `new()`. Kept separate so tests can target an
+    /// isolated file without mutating the process-global RTK_DB_PATH env var.
+    fn open_at_path(db_path: &std::path::Path) -> Result<Self> {
+        let conn = Connection::open(db_path)?;
         // Set busy_timeout first, separately from journal_mode=WAL.
         // When the Claude Code hook rewrites a command it first spawns `rtk rewrite`,
         // which starts a background telemetry thread that opens the DB.  If that
@@ -1652,15 +1658,14 @@ mod tests {
         // long enough that a busy_timeout of 0 fails immediately.
         const LOCK_HOLD_MS: u64 = 300;
 
-        let _guard = DB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
+        // Isolated DB file (no RTK_DB_PATH env mutation, so this can't race the
+        // other tracking tests that use the default DB under `cargo test --all`).
         let pid = std::process::id();
         let db_path = std::env::temp_dir().join(format!("rtk_busy_timeout_{}.db", pid));
         let _ = std::fs::remove_file(&db_path);
-        std::env::set_var("RTK_DB_PATH", &db_path);
 
-        // Create the schema and a connection carrying the busy_timeout pragma (the fix).
-        let tracker = Tracker::new().expect("tracker open must succeed");
+        // Connection carrying the busy_timeout pragma (the fix), at the isolated path.
+        let tracker = Tracker::open_at_path(&db_path).expect("tracker open must succeed");
 
         // Competing writer grabs the write lock and holds it briefly on a thread.
         let (locked_tx, locked_rx) = mpsc::channel();
@@ -1685,7 +1690,6 @@ mod tests {
         let result = tracker.record("git status", &cmd, 100, 20, 5);
 
         blocker.join().expect("blocker thread must finish");
-        std::env::remove_var("RTK_DB_PATH");
         let _ = std::fs::remove_file(&db_path);
 
         result.expect("record must wait for the concurrent lock and succeed (busy_timeout)");
