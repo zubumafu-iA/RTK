@@ -1450,6 +1450,10 @@ pub fn args_display(args: &[OsString]) -> String {
 mod tests {
     use super::*;
 
+    // Serializes tests that mutate the process-global RTK_DB_PATH env var so they
+    // don't race each other (set_var/remove_var is process-wide).
+    static DB_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     // 1. estimate_tokens — verify ~4 chars/token ratio
     #[test]
     fn test_estimate_tokens() {
@@ -1577,9 +1581,7 @@ mod tests {
     #[test]
     fn test_db_path_env_and_default() {
         use std::env;
-        use std::sync::Mutex;
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = DB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let custom_path = env::temp_dir().join("rtk_test_custom.db");
         env::set_var("RTK_DB_PATH", &custom_path);
@@ -1633,36 +1635,58 @@ mod tests {
         );
     }
 
-    // 12. busy_timeout pragma is applied even when journal_mode=WAL is already set.
-    // Regression: both pragmas were in one execute_batch() call. If journal_mode=WAL
-    // returned a transient error, busy_timeout was never set (stayed at 0), causing
-    // all lock-contention writes to fail immediately.
-    // Verify by opening two connections and writing from both — WAL + busy_timeout
-    // must allow this without returning a "database is locked" error.
+    // 12. busy_timeout pragma lets a tracked write WAIT for a concurrent writer's
+    // lock instead of failing immediately. Regression for #1082: both pragmas were
+    // in one execute_batch() call, so a transient journal_mode=WAL error left
+    // busy_timeout at 0 and every lock-contended write failed with SQLITE_BUSY —
+    // exactly the hook-spawned concurrent-rtk case where gain stats went missing.
+    // We reproduce real contention: a second connection holds the write lock on a
+    // background thread while the tracker attempts its INSERT.
     #[test]
-    fn test_busy_timeout_set_independently_of_wal_mode() {
+    fn test_record_waits_for_concurrent_write_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // The competing writer holds the lock this long: well under the 5s
+        // busy_timeout (so the waiting write succeeds when the fix is present) but
+        // long enough that a busy_timeout of 0 fails immediately.
+        const LOCK_HOLD_MS: u64 = 300;
+
+        let _guard = DB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         let pid = std::process::id();
+        let db_path = std::env::temp_dir().join(format!("rtk_busy_timeout_{}.db", pid));
+        let _ = std::fs::remove_file(&db_path);
+        std::env::set_var("RTK_DB_PATH", &db_path);
 
-        // Open DB twice: second open simulates hook-spawned concurrent connection
-        let tracker1 = Tracker::new().expect("first open must succeed");
-        let tracker2 = Tracker::new().expect("second open must succeed even with first open");
+        // Create the schema and a connection carrying the busy_timeout pragma (the fix).
+        let tracker = Tracker::new().expect("tracker open must succeed");
 
-        // Both connections should be able to write (busy_timeout guarantees no
-        // immediate lock-fail; WAL mode serialises writers without blocking readers)
-        let cmd1 = format!("git status hook_{}_a", pid);
-        let cmd2 = format!("git status hook_{}_b", pid);
-        tracker1
-            .record("git status", &cmd1, 100, 20, 5)
-            .expect("write from first connection must succeed");
-        tracker2
-            .record("git status", &cmd2, 100, 20, 5)
-            .expect("write from second connection must succeed");
+        // Competing writer grabs the write lock and holds it briefly on a thread.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let lock_path = db_path.clone();
+        let blocker = std::thread::spawn(move || {
+            let conn = Connection::open(&lock_path).expect("blocker open must succeed");
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .expect("blocker must acquire the write lock");
+            locked_tx.send(()).expect("signal lock held");
+            std::thread::sleep(Duration::from_millis(LOCK_HOLD_MS));
+            conn.execute_batch("COMMIT;")
+                .expect("blocker must release the write lock");
+        });
 
-        // Confirm both records are visible
-        let verify = Tracker::new().expect("verify tracker must open");
-        let recent = verify.get_recent(20).expect("get_recent must work");
-        assert!(recent.iter().any(|r| r.rtk_cmd == cmd1), "record A missing");
-        assert!(recent.iter().any(|r| r.rtk_cmd == cmd2), "record B missing");
+        locked_rx.recv().expect("blocker must signal the lock is held");
+
+        // With busy_timeout=5000 this INSERT waits for the lock; with busy_timeout=0
+        // (the bug) it returns SQLITE_BUSY immediately and the stat is lost.
+        let cmd = format!("git status hook_{}", pid);
+        let result = tracker.record("git status", &cmd, 100, 20, 5);
+
+        blocker.join().expect("blocker thread must finish");
+        std::env::remove_var("RTK_DB_PATH");
+        let _ = std::fs::remove_file(&db_path);
+
+        result.expect("record must wait for the concurrent lock and succeed (busy_timeout)");
     }
 
     // 13. TimedExecution::track succeeds even when a concurrent reader holds the DB.
