@@ -1675,7 +1675,9 @@ mod tests {
                 .expect("blocker must release the write lock");
         });
 
-        locked_rx.recv().expect("blocker must signal the lock is held");
+        locked_rx
+            .recv()
+            .expect("blocker must signal the lock is held");
 
         // With busy_timeout=5000 this INSERT waits for the lock; with busy_timeout=0
         // (the bug) it returns SQLITE_BUSY immediately and the stat is lost.
