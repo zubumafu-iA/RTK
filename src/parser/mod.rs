@@ -171,9 +171,7 @@ pub fn extract_json_object(input: &str) -> Option<&str> {
     let mut depth = 0;
     let mut in_string = false;
     let mut escape_next = false;
-    let chars: Vec<char> = input[start_pos..].chars().collect();
-
-    for (i, &ch) in chars.iter().enumerate() {
+    for (offset, ch) in input[start_pos..].char_indices() {
         if escape_next {
             escape_next = false;
             continue;
@@ -187,7 +185,7 @@ pub fn extract_json_object(input: &str) -> Option<&str> {
                 depth -= 1;
                 if depth == 0 {
                     // Found matching closing brace
-                    let end_pos = start_pos + i + 1; // +1 to include the `}`
+                    let end_pos = start_pos + offset + ch.len_utf8();
                     return Some(&input[start_pos..end_pos]);
                 }
             }
@@ -318,5 +316,17 @@ Scope: all 6 workspace projects
         let extracted = extract_json_object(input).expect("Should extract JSON");
         assert!(extracted.contains("test {should} not confuse parser"));
         assert_eq!(extracted, input);
+    }
+
+    #[test]
+    fn test_extract_json_object_with_multibyte_string() {
+        let input = r#"prefix
+{"numTotalTests": 1, "message": "测试输出"}
+suffix"#;
+        let expected = r#"{"numTotalTests": 1, "message": "测试输出"}"#;
+
+        let extracted = extract_json_object(input).expect("Should extract JSON");
+
+        assert_eq!(extracted, expected);
     }
 }
