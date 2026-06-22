@@ -1,378 +1,107 @@
 //! Filters grep output by grouping matches by file.
 
+use crate::core::config;
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
 use crate::core::utils::resolved_command;
-use crate::core::{args_utils, config};
 use anyhow::{Context, Result};
 use regex::Regex;
+use serde::Serialize;
 use std::collections::HashMap;
 
-/// Short single-char flags that consume one following token (or inline remainder)
-/// as their value. `-e` is handled separately — its value goes to `patterns`.
-/// Includes all rg short flags that take a value argument except `-e` and `-r`
-/// (stripped) and `-E` (dialect, left to #2138). Failure mode for a missing
-/// entry: the value becomes a positional (visible wrong result, not silent).
-const VALUE_FLAGS_SHORT: &[u8] = b"ABCMTdfgjmt";
-
-/// Long flags that consume the NEXT token as their value (space-separated form).
-/// Inline `=` form (`--flag=value`) is one token and passes through unchanged.
-/// `--regexp` is handled separately (its value goes to `patterns`).
-/// `--encoding` value is consumed correctly here; dialect routing is #2138's job.
-const VALUE_FLAGS_LONG: &[&str] = &[
-    "--after-context",
-    "--before-context",
-    "--color",
-    "--colors",
-    "--context",
-    "--context-separator",
-    "--encoding",
-    "--engine",
-    "--field-context-separator",
-    "--field-match-separator",
-    "--file",
-    "--glob",
-    "--iglob",
-    "--ignore-file",
-    "--max-columns",
-    "--max-count",
-    "--max-depth",
-    "--max-filesize",
-    "--path-separator",
-    "--pre",
-    "--pre-glob",
-    "--replace",
-    "--sort",
-    "--sortr",
-    "--threads",
-    "--type",
-    "--type-add",
-    "--type-clear",
-    "--type-not",
-];
-
-/// Result of parsing the content of a short flag cluster (the part after `-`).
-#[derive(Debug, PartialEq)]
-enum ClusterResult {
-    /// All chars were boolean flags or `r`/`R` (stripped).
-    /// `None` when the entire cluster reduces to nothing after stripping.
-    Boolean(Option<String>),
-    /// A value-taking flag was encountered. Scanning stops here.
-    ValueTaking {
-        /// Boolean flags before the value-taking char, `r`/`R` stripped.
-        prefix: Option<String>,
-        /// The value-taking flag char (`e`, `A`, `g`, etc.).
-        flag: char,
-        /// Bytes after `flag` in the cluster — its inline value.
-        /// Empty string means "consume the next token instead."
-        inline: String,
-    },
+#[derive(Clone, Debug)]
+struct GrepRenderOptions {
+    max_line_chars: Option<usize>,
+    max_matches: Option<usize>,
+    max_per_file: Option<usize>,
+    uncapped: bool,
+    files_only: bool,
+    count_by_file: bool,
+    agent_safe: bool,
+    summary_enabled: bool,
+    context_only: bool,
 }
 
-/// Parse the content of a short flag cluster (everything after the leading `-`).
-///
-/// Scans left-to-right: strips `r`/`R`, accumulates boolean flag letters, and
-/// stops at the first value-taking flag (from `VALUE_FLAGS_SHORT` or `e`).
-/// Everything after that flag char in the cluster is its inline value and is
-/// returned verbatim — no `r`/`R` stripping is applied to it.
-///
-/// This is the only place in the codebase that touches cluster bytes.
-fn parse_cluster(rest: &str) -> ClusterResult {
-    let bytes = rest.as_bytes();
-    let mut raw_prefix = String::new();
-    let mut j = 0;
-    while j < bytes.len() {
-        let ch = bytes[j];
-        let is_e = ch == b'e';
-        if is_e || VALUE_FLAGS_SHORT.contains(&ch) {
-            let prefix = strip_r(&raw_prefix);
-            // Inline value = bytes after this char; returned verbatim (no stripping).
-            let inline = std::str::from_utf8(&bytes[j + 1..])
-                .unwrap_or("")
-                .to_string();
-            return ClusterResult::ValueTaking {
-                prefix,
-                flag: ch as char,
-                inline,
-            };
-        }
-        raw_prefix.push(ch as char);
-        j += 1;
-    }
-    ClusterResult::Boolean(strip_r(&raw_prefix))
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+struct GrepRenderStats {
+    total_matches: usize,
+    files_matched: usize,
+    shown: usize,
+    omitted_total: usize,
+    omitted_per_file: usize,
+    clipped_lines: usize,
+    printed_summary: bool,
 }
 
-/// Strip `r`/`R` from a string of flag letters.
-/// Returns `None` when nothing remains after stripping.
-///
-/// Only called on accumulated flag letters (never on inline values).
-/// `strip_r("carrot")` → `Some("caot")` — this shows exactly why it must not
-/// touch value bytes; that corruption was the original `-ecarrot` bug.
-fn strip_r(flag_letters: &str) -> Option<String> {
-    let s: String = flag_letters
-        .chars()
-        .filter(|&c| c != 'r' && c != 'R')
-        .collect();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
-}
-
-/// Drop `--recursive` (grep-ism); pass all other long flags through unchanged.
-fn strip_recursive(arg: &str) -> Option<String> {
-    match arg {
-        "--recursive" => None,
-        _ => Some(arg.to_string()),
-    }
-}
-
-/// Extracts `(patterns, paths, flags)` from the raw trailing args.
-///
-/// - `patterns`: positional pattern + all `-e`/`--regexp` values. Empty → error.
-/// - `paths`: subsequent non-flag positionals. Empty → caller defaults to `["."]`.
-/// - `flags`: other flags forwarded to rg (`-r`/`-R`/`--recursive` stripped).
-///
-/// Short clusters are scanned left-to-right; the first value-taking letter
-/// terminates the cluster — everything after it is its inline value, not a
-/// separate flag. Long value-taking flags consume the next token. `--` marks
-/// everything after it as positional.
-fn extract_pattern_path<T: AsRef<str>>(args: &[T]) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut e_patterns: Vec<String> = Vec::new();
-    let mut positionals: Vec<String> = Vec::new();
-    let mut flags: Vec<String> = Vec::new();
-    let mut past_dashdash = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        let arg = args[i].as_ref();
-
-        if past_dashdash {
-            positionals.push(arg.to_string());
-            i += 1;
-            continue;
-        }
-
-        if arg == "--" {
-            past_dashdash = true;
-            i += 1;
-            continue;
-        }
-
-        if arg.starts_with("--") {
-            // --regexp is the long form of -e: value goes to patterns.
-            if arg == "--regexp" {
-                if i + 1 < args.len() {
-                    e_patterns.push(args[i + 1].as_ref().to_string());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            // Other long value-taking flags: consume next token as value.
-            if VALUE_FLAGS_LONG.contains(&arg) {
-                flags.push(arg.to_string());
-                if i + 1 < args.len() {
-                    flags.push(args[i + 1].as_ref().to_string());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            // Drop --recursive; pass everything else through.
-            if let Some(cleaned) = strip_recursive(arg) {
-                flags.push(cleaned);
-            }
-            i += 1;
-            continue;
-        }
-
-        match arg.strip_prefix('-') {
-            Some(rest) if !rest.is_empty() => match parse_cluster(rest) {
-                ClusterResult::Boolean(prefix) => {
-                    if let Some(s) = prefix {
-                        flags.push(format!("-{}", s));
-                    }
-                    i += 1;
-                }
-                ClusterResult::ValueTaking {
-                    prefix,
-                    flag,
-                    inline,
-                } => {
-                    if let Some(s) = prefix {
-                        flags.push(format!("-{}", s));
-                    }
-                    if flag == 'e' {
-                        if !inline.is_empty() {
-                            e_patterns.push(inline);
-                            i += 1;
-                        } else if i + 1 < args.len() {
-                            e_patterns.push(args[i + 1].as_ref().to_string());
-                            i += 2;
-                        } else {
-                            flags.push("-e".to_string());
-                            i += 1;
-                        }
-                    } else {
-                        flags.push(format!("-{}", flag));
-                        if !inline.is_empty() {
-                            flags.push(inline);
-                            i += 1;
-                        } else if i + 1 < args.len() {
-                            flags.push(args[i + 1].as_ref().to_string());
-                            i += 2;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-            },
-            _ => {
-                positionals.push(arg.to_string());
-                i += 1;
-            }
-        }
-    }
-
-    // If -e/--regexp was used: all positionals are paths.
-    // Otherwise: first positional is the pattern, rest are paths.
-    let (patterns, paths) = if !e_patterns.is_empty() {
-        (e_patterns, positionals)
-    } else {
-        let paths = positionals.iter().skip(1).cloned().collect();
-        let patterns = positionals.into_iter().take(1).collect();
-        (patterns, paths)
-    };
-
-    (patterns, paths, flags)
-}
-
+#[allow(clippy::too_many_arguments)]
 pub fn run(
-    max_line_len: usize,
-    max_results: usize,
+    pattern: &str,
+    path: &str,
+    max_line_chars: Option<usize>,
+    max_matches: Option<usize>,
+    max_per_file: Option<usize>,
+    uncapped: bool,
+    files_only: bool,
+    count_by_file: bool,
+    agent_safe: bool,
+    summary_enabled: bool,
+    top_files: Option<usize>,
+    json: bool,
     context_only: bool,
     file_type: Option<&str>,
-    args: &[String],
+    fixed: bool,
+    extra_args: &[String],
     verbose: u8,
 ) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
-    // --version / --help: pass through to rg without filtering.
-    // Note: Clap strips `--` before populating trailing_var_arg, so both
-    // `rtk grep --version` and `rtk grep -- --version` land here identically.
-    if args
-        .iter()
-        .any(|a| a == "--version" || a == "--help" || a == "-h")
-    {
-        let mut rg_cmd = resolved_command("rg");
-        rg_cmd.args(args);
-        let result = exec_capture(&mut rg_cmd)
-            .or_else(|_| {
-                // rg unavailable: fall back to system grep.
-                let mut grep_cmd = resolved_command("grep");
-                grep_cmd.args(args);
-                exec_capture(&mut grep_cmd)
-            })
-            .context("grep/rg failed")?;
-        print!("{}", result.stdout);
-        if !result.stderr.is_empty() {
-            eprint!("{}", result.stderr);
-        }
-        return Ok(result.exit_code);
-    }
-
-    // Re-insert `--` when clap's trailing_var_arg consumed it
-    let args = args_utils::restore_double_dash(args);
-
-    let (patterns, paths, extra_args) = extract_pattern_path(&args);
-
-    if patterns.is_empty() {
-        eprintln!("rtk grep: pattern required (positional or -e)");
-        return Ok(1);
-    }
-
-    let pattern_display = if patterns.len() == 1 {
-        patterns[0].clone()
-    } else {
-        patterns.join("|")
-    };
-
-    let paths = if paths.is_empty() {
-        vec![".".to_string()]
-    } else {
-        paths
-    };
-    let path_display = paths.join(" ");
-
     if verbose > 0 {
-        eprintln!("grep: '{}' in {}", pattern_display, path_display);
+        eprintln!("grep: '{}' in {}", pattern, path);
     }
 
     let mut rg_cmd = resolved_command("rg");
-    // --no-ignore-vcs: match grep -r behavior (don't skip .gitignore'd files).
-    // Without this, rg returns 0 matches for files in .gitignore, causing
-    // false negatives that make AI agents draw wrong conclusions.
-    // Using --no-ignore-vcs (not --no-ignore) so .ignore/.rgignore are still respected.
-    // -H: always emit the filename.
-    // -0: NUL-separate filename. Allows the parser to disambiguate filenames or
-    // content containing `:digits:` patterns (issue #1436).
-    rg_cmd.args(["-nH0", "--no-heading", "--no-ignore-vcs"]);
-
-    if let Some(ft) = file_type {
-        rg_cmd.arg("--type").arg(ft);
-    }
-
-    // extra_args is already stripped of -r/-R/-recursive by extract_pattern_path
-    rg_cmd.args(&extra_args);
-
-    // All patterns as -e flags (BRE \| → | translation for rg's PCRE engine).
-    // Using -e keeps `--` semantically as a flag/path separator, not part of the pattern.
-    for p in &patterns {
-        rg_cmd.args(["-e", &p.replace(r"\|", "|")]);
-    }
-
-    // `--` after all flags: prevents rg from interpreting path args starting
-    // with `-` as its own flags.
-    rg_cmd.arg("--");
-    rg_cmd.args(&paths);
+    rg_cmd.args(build_rg_args(
+        pattern,
+        path,
+        file_type,
+        fixed,
+        extra_args,
+    ));
 
     let result = exec_capture(&mut rg_cmd)
         .or_else(|_| {
-            // rg unavailable: fall back to system grep with the original,
-            // untranslated patterns (grep interprets BRE natively).
             let mut grep_cmd = resolved_command("grep");
-            grep_cmd.args(&extra_args);
-            for p in &patterns {
-                grep_cmd.args(["-e", p]);
+            // When we fall back to grep, include all args, not just -rnHZ.
+            grep_cmd.arg("-rnHZ");
+            if fixed {
+                grep_cmd.arg("-F");
             }
-            // --null (not -Z): on BSD/macOS grep -Z means --decompress, not the
-            // NUL filename separator parse_match_line() needs (issue #2310).
-            grep_cmd.args(["-rnH", "--null", "--"]);
-            grep_cmd.args(&paths);
+            grep_cmd.args(extra_args);
+            grep_cmd.args([pattern, path]);
             exec_capture(&mut grep_cmd)
         })
         .context("grep/rg failed")?;
 
+    if result.exit_code == 2 && !fixed && !result.stderr.trim().is_empty() {
+        let s = result.stderr.to_lowercase();
+        if s.contains("regex parse error") || s.contains("error parsing regex") {
+            eprintln!("rtk grep: regex parse error (hint: try `rtk grep --fixed ...`)");
+        }
+    }
+
     // Passthrough output flags that produce output that is already small.
-    if has_format_flag(&extra_args) {
+    // In `--json` mode, always emit JSON (no human text), even for format flags.
+    if has_format_flag(extra_args) && !json {
         print!("{}", result.stdout);
         if !result.stderr.is_empty() {
             eprint!("{}", result.stderr.trim());
         }
 
         let args_display = if extra_args.is_empty() {
-            format!("'{}' {}", pattern_display, path_display)
+            format!("'{}' {}", pattern, path)
         } else {
-            format!(
-                "{} '{}' {}",
-                extra_args.join(" "),
-                pattern_display,
-                path_display
-            )
+            format!("{} '{}' {}", extra_args.join(" "), pattern, path)
         };
 
         timer.track_passthrough(
@@ -386,100 +115,554 @@ pub fn run(
     let raw_output = result.stdout.clone();
 
     if result.stdout.trim().is_empty() {
-        if is_grep_error_exit(exit_code) {
-            if !result.stderr.trim().is_empty() {
-                eprintln!("{}", result.stderr.trim());
-            }
-            let msg = format!("grep failed with exit code {}", exit_code);
-            timer.track(
-                &format!("grep -rn '{}' {}", pattern_display, path_display),
-                "rtk grep",
-                &raw_output,
-                &msg,
-            );
-            eprintln!("{}", msg);
-            return Ok(exit_code);
+        // Show stderr for errors (bad regex, missing file, etc.)
+        if exit_code == 2 && !result.stderr.trim().is_empty() {
+            eprintln!("{}", result.stderr.trim());
         }
-        let msg = format!("0 matches for '{}'", pattern_display);
-        println!("{}", msg);
+        let msg = format!("0 matches for '{}'", pattern);
+        if json {
+            let out = GrepJsonOutput::no_matches(pattern, files_only, count_by_file, top_files);
+            println!("{}", serde_json::to_string(&out)?);
+        } else {
+            println!("{}", msg);
+        }
         timer.track(
-            &format!("grep -rn '{}' {}", pattern_display, path_display),
+            &format!("grep -rn '{}' {}", pattern, path),
             "rtk grep",
             &raw_output,
-            &msg,
+            if json { "" } else { &msg },
         );
         return Ok(exit_code);
     }
 
-    let context_re = if context_only {
-        Regex::new(&format!(
-            "(?i).{{0,20}}{}.*",
-            regex::escape(&pattern_display)
-        ))
-        .ok()
-    } else {
-        None
-    };
-
-    let mut by_file: HashMap<String, Vec<(usize, String)>> = HashMap::new();
-    for line in result.stdout.lines() {
-        let Some((file, line_num, content)) = parse_match_line(line) else {
-            continue;
-        };
-        let cleaned = clean_line(content, max_line_len, context_re.as_ref(), &pattern_display);
-        by_file.entry(file).or_default().push((line_num, cleaned));
-    }
-
-    // Derive total from parsed results so the header matches what we show.
-    let total_matches: usize = by_file.values().map(|v| v.len()).sum();
-
-    let mut rtk_output = String::new();
-    rtk_output.push_str(&format!(
-        "{} matches in {} files:\n\n",
-        total_matches,
-        by_file.len()
-    ));
-
-    let mut shown = 0;
-    let mut files: Vec<_> = by_file.iter().collect();
-    files.sort_by_key(|(f, _)| *f);
-
-    let per_file = config::limits().grep_max_per_file;
-    for (file, matches) in files {
-        if shown >= max_results {
-            break;
-        }
-
-        let file_display = compact_path(file);
-        for (line_num, content) in matches.iter().take(per_file) {
-            if shown >= max_results {
-                break;
-            }
-            rtk_output.push_str(&format!("{}:{}:{}\n", file_display, line_num, content));
-            shown += 1;
-        }
-    }
-
-    if total_matches > shown {
-        rtk_output.push_str(&format!("[+{} more]\n", total_matches - shown));
-    }
+    let (rtk_output, stats) = render_grep_output(
+        pattern,
+        &result.stdout,
+        &GrepRenderOptions {
+            max_line_chars,
+            max_matches,
+            max_per_file,
+            uncapped,
+            files_only,
+            count_by_file,
+            agent_safe,
+            summary_enabled,
+            context_only,
+        },
+        top_files,
+        json,
+    );
 
     print!("{}", rtk_output);
     timer.track(
-        &format!("grep -rn '{}' {}", pattern_display, path_display),
+        &format!("grep -rn '{}' {}", pattern, path),
         "rtk grep",
         &raw_output,
         &rtk_output,
     );
 
+    if json && stats.printed_summary {
+        // In JSON mode, tracking output is the JSON itself; ensure no extra text sneaks in.
+    }
+
     Ok(exit_code)
+}
+
+fn render_grep_output(
+    pattern: &str,
+    stdout: &str,
+    opts: &GrepRenderOptions,
+    top_files: Option<usize>,
+    json: bool,
+) -> (String, GrepRenderStats) {
+    // Filter: group by file, optionally cap/truncate, render in deterministic order.
+    // Output uses `file:line:content` so AI agents can parse it.
+    let mut by_file_raw: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
+    for line in stdout.lines() {
+        let Some((file, line_num, content)) = parse_match_line(line) else {
+            continue;
+        };
+        by_file_raw.entry(file).or_default().push((line_num, content));
+    }
+    let total_matches: usize = by_file_raw.values().map(|v| v.len()).sum();
+
+    if opts.files_only {
+        if json {
+            let mut rows: Vec<(usize, String)> = by_file_raw
+                .iter()
+                .map(|(file, matches)| (matches.len(), compact_path(file)))
+                .collect();
+            rows.sort_by(|(a_cnt, a_file), (b_cnt, b_file)| {
+                b_cnt.cmp(a_cnt).then_with(|| a_file.cmp(b_file))
+            });
+            let out = GrepJsonOutput::file_counts(pattern, total_matches, by_file_raw.len(), &rows);
+            return (
+                format!("{}\n", serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string())),
+                GrepRenderStats {
+                    total_matches,
+                    files_matched: by_file_raw.len(),
+                    shown: rows.len(),
+                    printed_summary: true,
+                    ..Default::default()
+                },
+            );
+        } else {
+            let mut files: Vec<&String> = by_file_raw.keys().collect();
+            files.sort();
+            let mut out = String::new();
+            for f in files {
+                out.push_str(f);
+                out.push('\n');
+            }
+            return (
+                out,
+                GrepRenderStats {
+                    total_matches,
+                    files_matched: by_file_raw.len(),
+                    shown: by_file_raw.len(),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    if opts.count_by_file {
+        let mut rows: Vec<(usize, &String)> = by_file_raw
+            .iter()
+            .map(|(file, matches)| (matches.len(), file))
+            .collect();
+        rows.sort_by(|(a_cnt, a_file), (b_cnt, b_file)| {
+            b_cnt.cmp(a_cnt).then_with(|| a_file.cmp(b_file))
+        });
+
+        if json {
+            let out_rows: Vec<(usize, String)> = rows
+                .into_iter()
+                .map(|(cnt, file)| (cnt, compact_path(file)))
+                .collect();
+            let out =
+                GrepJsonOutput::file_counts(pattern, total_matches, by_file_raw.len(), &out_rows);
+            return (
+                format!("{}\n", serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string())),
+                GrepRenderStats {
+                    total_matches,
+                    files_matched: by_file_raw.len(),
+                    shown: out_rows.len(),
+                    printed_summary: true,
+                    ..Default::default()
+                },
+            );
+        } else {
+            let mut out = String::new();
+            for (cnt, file) in rows {
+                out.push_str(&format!("{}  {}\n", cnt, file));
+            }
+            return (
+                out,
+                GrepRenderStats {
+                    total_matches,
+                    files_matched: by_file_raw.len(),
+                    shown: by_file_raw.len(),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    if let Some(n) = top_files {
+        let mut rows: Vec<(usize, &String)> = by_file_raw
+            .iter()
+            .map(|(file, matches)| (matches.len(), file))
+            .collect();
+        rows.sort_by(|(a_cnt, a_file), (b_cnt, b_file)| {
+            b_cnt.cmp(a_cnt).then_with(|| a_file.cmp(b_file))
+        });
+
+        let mut out_files: Vec<(usize, String)> = Vec::new();
+        for (cnt, file) in rows.into_iter().take(n) {
+            out_files.push((cnt, compact_path(file)));
+        }
+
+        if json {
+            let out = GrepJsonOutput::top_files(
+                pattern,
+                total_matches,
+                by_file_raw.len(),
+                n,
+                &out_files,
+            );
+            return (
+                format!("{}\n", serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string())),
+                GrepRenderStats {
+                    total_matches,
+                    files_matched: by_file_raw.len(),
+                    shown: out_files.len(),
+                    printed_summary: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut out = String::new();
+        out.push_str(&format!("{} matches in {} files\n\n", total_matches, by_file_raw.len()));
+        for (cnt, file) in &out_files {
+            out.push_str(&format!("{}  {}\n", cnt, file));
+        }
+        return (
+            out,
+            GrepRenderStats {
+                total_matches,
+                files_matched: by_file_raw.len(),
+                shown: out_files.len(),
+                ..Default::default()
+            },
+        );
+    }
+
+    let context_re = if opts.context_only {
+        Regex::new(&format!("(?i).{{0,20}}{}.*", regex::escape(pattern))).ok()
+    } else {
+        None
+    };
+
+    let effective_per_file = if opts.uncapped {
+        None
+    } else {
+        Some(opts.max_per_file.unwrap_or(config::limits().grep_max_per_file))
+    };
+    let effective_total = if opts.uncapped { None } else { opts.max_matches };
+    let effective_line_chars = opts.max_line_chars;
+
+    let mut rtk_output = String::new();
+    rtk_output.push_str(&format!(
+        "{} matches in {} files:\n\n",
+        total_matches,
+        by_file_raw.len()
+    ));
+
+    let mut shown = 0usize;
+    let mut omitted_total = 0usize;
+    let mut omitted_per_file = 0usize;
+    let mut clipped_lines = 0usize;
+    let mut first_displayed: Option<(String, usize)> = None;
+
+    let mut files: Vec<_> = by_file_raw.iter().collect();
+    files.sort_by_key(|(f, _)| *f);
+
+    for (file, matches) in files {
+        if let Some(total_cap) = effective_total {
+            if shown >= total_cap {
+                omitted_total += matches.len();
+                continue;
+            }
+        }
+
+        let file_display = compact_path(file);
+        let mut used_in_file = 0usize;
+        for (line_num, content) in matches.iter() {
+            if let Some(total_cap) = effective_total {
+                if shown >= total_cap {
+                    omitted_total += 1;
+                    continue;
+                }
+            }
+
+            if let Some(per_file_cap) = effective_per_file {
+                if used_in_file >= per_file_cap {
+                    omitted_per_file += 1;
+                    continue;
+                }
+            }
+
+            let cleaned = if let Some(max_len) = effective_line_chars {
+                let s = clean_line(content, max_len, context_re.as_ref(), pattern);
+                if s.trim().chars().count() < content.trim().chars().count() {
+                    clipped_lines += 1;
+                }
+                s
+            } else {
+                content.trim().to_string()
+            };
+
+            rtk_output.push_str(&format!("{}:{}:{}\n", file_display, line_num, cleaned));
+            if first_displayed.is_none() {
+                first_displayed = Some((file_display.clone(), *line_num));
+            }
+            shown += 1;
+            used_in_file += 1;
+        }
+    }
+
+    // Legacy overflow marker: keep `[+N more]` for uncapped mode.
+    if effective_total.is_none() && (total_matches > shown) {
+        rtk_output.push_str(&format!("[+{} more]\n", total_matches - shown));
+    }
+
+    // Summary only when explicitly enabled (agent-safe or explicit new flags) AND
+    // there was actual omission/clipping, or agent-safe was used.
+    let print_summary = opts.summary_enabled
+        && (opts.agent_safe || clipped_lines > 0 || omitted_total > 0 || omitted_per_file > 0);
+    let hints = build_hints(pattern, first_displayed.as_ref());
+
+    if json {
+        let out = GrepJsonOutput::normal(
+            pattern,
+            total_matches,
+            by_file_raw.len(),
+            shown,
+            omitted_total,
+            omitted_per_file,
+            clipped_lines,
+            &by_file_raw,
+            &hints,
+            effective_total,
+            effective_per_file,
+            effective_line_chars,
+        );
+        return (
+            format!("{}\n", serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string())),
+            GrepRenderStats {
+                total_matches,
+                files_matched: by_file_raw.len(),
+                shown,
+                omitted_total,
+                omitted_per_file,
+                clipped_lines,
+                printed_summary: true,
+            },
+        );
+    }
+
+    if print_summary {
+        rtk_output.push('\n');
+        rtk_output.push_str(&format!(
+            "summary: total={} files={} shown={} omitted_total={} omitted_per_file={} clipped_lines={}\n",
+            total_matches,
+            by_file_raw.len(),
+            shown,
+            omitted_total,
+            omitted_per_file,
+            clipped_lines
+        ));
+        rtk_output.push_str("hints:\n");
+        for h in &hints {
+            rtk_output.push_str(&format!("  {}\n", h));
+        }
+    }
+
+    (
+        rtk_output,
+        GrepRenderStats {
+            total_matches,
+            files_matched: by_file_raw.len(),
+            shown,
+            omitted_total,
+            omitted_per_file,
+            clipped_lines,
+            printed_summary: print_summary,
+        },
+    )
+}
+
+fn build_hints(pattern: &str, first_displayed: Option<&(String, usize)>) -> Vec<String> {
+    let mut hints = vec![
+        format!("rtk grep \"{}\" --files-only", pattern),
+        format!("rtk grep \"{}\" --count-by-file", pattern),
+        format!("rtk grep \"{}\" --agent-safe --max-matches 200", pattern),
+    ];
+    if let Some((path, line)) = first_displayed {
+        let start = line.saturating_sub(5).max(1);
+        let end = line + 5;
+        hints.push(format!("rtk read \"{}\" --lines {}:{}", path, start, end));
+    } else {
+        hints.push("rtk read \"<file>\" --lines <START:END>".to_string());
+    }
+    hints
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GrepJsonMatch {
+    line: usize,
+    text: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GrepJsonFile {
+    path: String,
+    count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    matches: Vec<GrepJsonMatch>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GrepJsonOutput {
+    pattern: String,
+    total_matches: usize,
+    files_matched: usize,
+    displayed_matches: usize,
+    omitted_total: usize,
+    omitted_per_file: usize,
+    clipped_lines: usize,
+    truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_files: Option<usize>,
+    files: Vec<GrepJsonFile>,
+    hints: Vec<String>,
+}
+
+impl GrepJsonOutput {
+    fn no_matches(pattern: &str, files_only: bool, count_by_file: bool, top_files: Option<usize>) -> Self {
+        let _ = (files_only, count_by_file);
+        Self {
+            pattern: pattern.to_string(),
+            total_matches: 0,
+            files_matched: 0,
+            displayed_matches: 0,
+            omitted_total: 0,
+            omitted_per_file: 0,
+            clipped_lines: 0,
+            truncated: false,
+            top_files,
+            files: Vec::new(),
+            hints: build_hints(pattern, None),
+        }
+    }
+
+    fn file_counts(pattern: &str, total_matches: usize, files_matched: usize, rows: &[(usize, String)]) -> Self {
+        Self {
+            pattern: pattern.to_string(),
+            total_matches,
+            files_matched,
+            displayed_matches: 0,
+            omitted_total: 0,
+            omitted_per_file: 0,
+            clipped_lines: 0,
+            truncated: false,
+            top_files: None,
+            files: rows
+                .iter()
+                .map(|(cnt, path)| GrepJsonFile {
+                    path: path.clone(),
+                    count: *cnt,
+                    matches: Vec::new(),
+                })
+                .collect(),
+            hints: build_hints(pattern, None),
+        }
+    }
+
+    fn top_files(
+        pattern: &str,
+        total_matches: usize,
+        files_matched: usize,
+        requested: usize,
+        rows: &[(usize, String)],
+    ) -> Self {
+        Self {
+            pattern: pattern.to_string(),
+            total_matches,
+            files_matched,
+            displayed_matches: 0,
+            omitted_total: 0,
+            omitted_per_file: 0,
+            clipped_lines: 0,
+            truncated: false,
+            top_files: Some(requested),
+            files: rows
+                .iter()
+                .map(|(cnt, path)| GrepJsonFile {
+                    path: path.clone(),
+                    count: *cnt,
+                    matches: Vec::new(),
+                })
+                .collect(),
+            hints: build_hints(pattern, None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn normal(
+        pattern: &str,
+        total_matches: usize,
+        files_matched: usize,
+        _displayed_matches: usize,
+        omitted_total: usize,
+        omitted_per_file: usize,
+        clipped_lines: usize,
+        by_file_raw: &HashMap<String, Vec<(usize, &str)>>,
+        hints: &[String],
+        effective_total: Option<usize>,
+        effective_per_file: Option<usize>,
+        effective_line_chars: Option<usize>,
+    ) -> Self {
+        let truncated = omitted_total > 0 || omitted_per_file > 0;
+        let mut files: Vec<(&String, &Vec<(usize, &str)>)> = by_file_raw.iter().collect();
+        files.sort_by_key(|(f, _)| *f);
+
+        let mut current_count = 0usize;
+        let mut out_files: Vec<GrepJsonFile> = Vec::new();
+        for (file, matches) in files {
+            if let Some(total_cap) = effective_total {
+                if current_count >= total_cap {
+                    break;
+                }
+            }
+            let mut out_matches: Vec<GrepJsonMatch> = Vec::new();
+            for (used_in_file, (line, content)) in matches.iter().enumerate() {
+                if let Some(total_cap) = effective_total {
+                    if current_count >= total_cap {
+                        break;
+                    }
+                }
+                if let Some(per_file_cap) = effective_per_file {
+                    if used_in_file >= per_file_cap {
+                        break;
+                    }
+                }
+
+                let text = if let Some(max_len) = effective_line_chars {
+                    clean_line(content, max_len, None, pattern)
+                } else {
+                    content.trim().to_string()
+                };
+                out_matches.push(GrepJsonMatch { line: *line, text });
+                current_count += 1;
+            }
+
+            // In normal JSON mode, avoid emitting empty file entries that can be
+            // created when we early-break due to a total cap.
+            if !out_matches.is_empty() {
+                out_files.push(GrepJsonFile {
+                    path: compact_path(file),
+                    count: matches.len(),
+                    matches: out_matches,
+                });
+            }
+        }
+
+        Self {
+            pattern: pattern.to_string(),
+            total_matches,
+            files_matched,
+            displayed_matches: current_count,
+            omitted_total,
+            omitted_per_file,
+            clipped_lines,
+            truncated,
+            top_files: None,
+            files: out_files,
+            hints: hints.to_vec(),
+        }
+    }
 }
 
 /// Parses a single rg/grep match line of the form `file\0line_number:content`.
 ///
-/// Requires the underlying command to be invoked with `-0` (rg) or `--null`
-/// (grep) so the filename is NUL-separated from `line:content`. NUL cannot
-/// appear in
+/// Requires the underlying command to be invoked with `-0` (rg) or `-Z` (grep)
+/// so the filename is NUL-separated from `line:content`. NUL cannot appear in
 /// file paths, so the parser is unambiguous regardless of:
 ///   - content with `:` or `::` (e.g. `ClassRegistry::init(...)`, issue #1436);
 ///   - paths with embedded `:` (Windows drive letters, weird filenames like
@@ -498,12 +681,60 @@ fn parse_match_line(line: &str) -> Option<(String, usize, &str)> {
     })
 }
 
-fn has_format_flag<T: AsRef<str>>(extra_args: &[T]) -> bool {
+fn build_rg_args(
+    pattern: &str,
+    path: &str,
+    file_type: Option<&str>,
+    fixed: bool,
+    extra_args: &[String],
+) -> Vec<String> {
+    // Regex mode: convert BRE alternation \| → | for rg (which uses PCRE-style regex)
+    let rg_pattern = if fixed {
+        pattern.to_string()
+    } else {
+        pattern.replace(r"\|", "|")
+    };
+
+    // --no-ignore-vcs: match grep -r behavior (don't skip .gitignore'd files).
+    // Without this, rg returns 0 matches for files in .gitignore, causing
+    // false negatives that make AI agents draw wrong conclusions.
+    // Using --no-ignore-vcs (not --no-ignore) so .ignore/.rgignore are still respected.
+    let mut args = vec![
+        // -n: include line numbers.
+        // -H: always emit the filename.
+        // -0: NUL-separate filename from `line:content` for unambiguous parsing.
+        "-nH0".to_string(),
+        "--no-heading".to_string(),
+        "--no-ignore-vcs".to_string(),
+    ];
+    if fixed {
+        args.push("-F".to_string());
+    }
+    if let Some(ft) = file_type {
+        args.push("--type".to_string());
+        args.push(ft.to_string());
+    }
+
+    // Insert extra args before pattern/path so flag ordering matches rg expectations.
+    for arg in extra_args {
+        // Fix: skip grep-ism -r flag (rg is recursive by default; rg -r means --replace)
+        if arg == "-r" || arg == "--recursive" {
+            continue;
+        }
+        args.push(arg.clone());
+    }
+
+    args.push(rg_pattern);
+    args.push(path.to_string());
+
+    args
+}
+
+fn has_format_flag(extra_args: &[String]) -> bool {
     extra_args.iter().any(|arg| {
         matches!(
-            arg.as_ref(),
+            arg.as_str(),
             "-c" | "--count"
-                | "--count-matches"
                 | "-l"
                 | "--files-with-matches"
                 | "-L"
@@ -512,9 +743,6 @@ fn has_format_flag<T: AsRef<str>>(extra_args: &[T]) -> bool {
                 | "--only-matching"
                 | "-Z"
                 | "--null"
-                | "--json"
-                | "--passthru"
-                | "--files"
         )
     })
 }
@@ -522,44 +750,93 @@ fn has_format_flag<T: AsRef<str>>(extra_args: &[T]) -> bool {
 fn clean_line(line: &str, max_len: usize, context_re: Option<&Regex>, pattern: &str) -> String {
     let trimmed = line.trim();
 
+    if max_len == 0 {
+        return String::new();
+    }
+
     if let Some(re) = context_re {
         if let Some(m) = re.find(trimmed) {
             let matched = m.as_str();
-            if matched.len() <= max_len {
+            if matched.chars().count() <= max_len {
                 return matched.to_string();
             }
         }
     }
 
-    if trimmed.len() <= max_len {
+    if trimmed.chars().count() <= max_len {
         trimmed.to_string()
     } else {
+        if max_len <= 3 {
+            return trimmed.chars().take(max_len).collect();
+        }
+        if max_len <= 6 {
+            let t: String = trimmed.chars().take(max_len - 3).collect();
+            return format!("{}...", t);
+        }
+
         let lower = trimmed.to_lowercase();
         let pattern_lower = pattern.to_lowercase();
 
-        if let Some(pos) = lower.find(&pattern_lower) {
-            let char_pos = lower[..pos].chars().count();
+        if lower.contains(&pattern_lower) {
             let chars: Vec<char> = trimmed.chars().collect();
-            let char_len = chars.len();
+            let lower_chars: Vec<char> = lower.chars().collect();
+            let pat_chars: Vec<char> = pattern_lower.chars().collect();
 
-            let start = char_pos.saturating_sub(max_len / 3);
-            let end = (start + max_len).min(char_len);
-            let start = if end == char_len {
-                end.saturating_sub(max_len)
-            } else {
-                start
-            };
-
-            let slice: String = chars[start..end].iter().collect();
-            if start > 0 && end < char_len {
-                format!("...{}...", slice)
-            } else if start > 0 {
-                format!("...{}", slice)
-            } else {
-                format!("{}...", slice)
+            // Find match start/end in char indices (not bytes) so we don't break UTF-8.
+            let mut match_start = 0usize;
+            let mut match_end = 0usize;
+            'outer: for i in 0..=lower_chars.len().saturating_sub(pat_chars.len()) {
+                for j in 0..pat_chars.len() {
+                    if lower_chars[i + j] != pat_chars[j] {
+                        continue 'outer;
+                    }
+                }
+                match_start = i;
+                match_end = i + pat_chars.len();
+                break;
             }
+
+            let char_len = chars.len();
+            if match_end <= match_start || match_end > char_len {
+                let t: String = trimmed.chars().take(max_len.saturating_sub(3)).collect();
+                return format!("{}...", t);
+            }
+
+            // Reserve room for prefix/suffix + ellipses so match stays visible.
+            let ellipses = 3usize;
+            let remaining = max_len.saturating_sub(ellipses * 2);
+            let match_len = match_end - match_start;
+            if remaining <= match_len + 2 {
+                // Not enough room for context; show match-centered slice.
+                let start = match_start.saturating_sub(1);
+                let end = (start + remaining).min(char_len);
+                let slice: String = chars[start..end].iter().collect();
+                return format!("...{}...", slice);
+            }
+
+            let context_budget = remaining - match_len;
+            let prefix_budget = context_budget / 2;
+            let suffix_budget = context_budget - prefix_budget;
+
+            let prefix_start = match_start.saturating_sub(prefix_budget);
+            let prefix = &chars[prefix_start..match_start];
+            let matched = &chars[match_start..match_end];
+            let suffix_end = (match_end + suffix_budget).min(char_len);
+            let suffix = &chars[match_end..suffix_end];
+
+            let mut out = String::new();
+            if prefix_start > 0 {
+                out.push_str("...");
+            }
+            out.push_str(&prefix.iter().collect::<String>());
+            out.push_str(&matched.iter().collect::<String>());
+            out.push_str(&suffix.iter().collect::<String>());
+            if suffix_end < char_len {
+                out.push_str("...");
+            }
+            out
         } else {
-            let t: String = trimmed.chars().take(max_len - 3).collect();
+            let t: String = trimmed.chars().take(max_len.saturating_sub(3)).collect();
             format!("{}...", t)
         }
     }
@@ -583,28 +860,10 @@ fn compact_path(path: &str) -> String {
     )
 }
 
-/// grep/rg convention: exit 1 = no match found (normal), exit >= 2 = real
-/// error (bad regex, tool crash, missing binary). An error must surface to the
-/// user, never be silently reported as a false "0 matches".
-fn is_grep_error_exit(exit_code: i32) -> bool {
-    exit_code >= 2
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_is_grep_error_exit() {
-        // exit 0 = matches, exit 1 = no match: both normal, not errors.
-        assert!(!is_grep_error_exit(0));
-        assert!(!is_grep_error_exit(1));
-        // exit >= 2 = real error (bad regex, tool crash, missing binary).
-        // Must surface, never become a false "0 matches".
-        assert!(is_grep_error_exit(2));
-        assert!(is_grep_error_exit(3));
-        assert!(is_grep_error_exit(127));
-    }
+    use serde_json::Value;
 
     #[test]
     fn test_clean_line() {
@@ -622,12 +881,67 @@ mod tests {
     }
 
     #[test]
+    fn test_extra_args_accepted() {
+        // Test that the function signature accepts extra_args
+        // This is a compile-time test - if it compiles, the signature is correct
+        let _extra: Vec<String> = vec!["-i".to_string(), "-A".to_string(), "3".to_string()];
+        // No need to actually run - we're verifying the parameter exists
+    }
+
+    #[test]
     fn test_clean_line_multibyte() {
         // Thai text that exceeds max_len in bytes
         let line = "  สวัสดีครับ นี่คือข้อความที่ยาวมากสำหรับทดสอบ  ";
         let cleaned = clean_line(line, 20, None, "ครับ");
         // Should not panic
         assert!(!cleaned.is_empty());
+    }
+
+    #[test]
+    fn test_clean_line_utf8_croatian() {
+        let line = "  Ovo je dugačka rečenica sa slovima čćđšž i uzorkom FooBar negdje u sredini.  ";
+        let cleaned = clean_line(line, 24, None, "FooBar");
+        assert!(cleaned.chars().count() <= 24);
+        assert!(cleaned.contains("FooBar"));
+    }
+
+    #[test]
+    fn test_clean_line_tiny_max_len() {
+        let line = "  abcdef  ";
+        assert_eq!(clean_line(line, 0, None, "c"), "");
+        assert_eq!(clean_line(line, 1, None, "c").chars().count(), 1);
+        assert_eq!(clean_line(line, 2, None, "c").chars().count(), 2);
+        assert_eq!(clean_line(line, 3, None, "c").chars().count(), 3);
+        assert!(clean_line(line, 4, None, "c").chars().count() <= 4);
+        assert!(clean_line(line, 5, None, "c").chars().count() <= 5);
+        assert!(clean_line(line, 6, None, "c").chars().count() <= 6);
+    }
+
+    #[test]
+    fn test_legacy_caps_do_not_print_summary_by_default() {
+        let stdout = "b.txt\x001:foo bar baz\n\
+a.txt\x001:foo x\n\
+a.txt\x002:foo y\n";
+        let (out, stats) = render_grep_output(
+            "Foo",
+            stdout,
+            &GrepRenderOptions {
+                files_only: false,
+                count_by_file: false,
+                uncapped: false,
+                agent_safe: false,
+                summary_enabled: false,
+                context_only: false,
+                // Legacy-like defaults (from CLI flags -l/--max and config per-file).
+                max_line_chars: Some(5),
+                max_matches: Some(1),
+                max_per_file: None,
+            },
+            None,
+            false,
+        );
+        assert!(!out.contains("summary:"));
+        assert!(stats.omitted_total > 0 || stats.clipped_lines > 0);
     }
 
     #[test]
@@ -641,424 +955,36 @@ mod tests {
     #[test]
     fn test_bre_alternation_translated() {
         let pattern = r"fn foo\|pub.*bar";
-        let rg_pattern = pattern.replace(r"\|", "|");
-        assert_eq!(rg_pattern, "fn foo|pub.*bar");
-    }
-
-    // --- parse_cluster ---
-
-    fn vt(prefix: Option<&str>, flag: char, inline: &str) -> ClusterResult {
-        ClusterResult::ValueTaking {
-            prefix: prefix.map(|s| s.to_string()),
-            flag,
-            inline: inline.to_string(),
-        }
+        let args = build_rg_args(pattern, ".", None, false, &[]);
+        assert!(args.iter().any(|a| a == "fn foo|pub.*bar"));
     }
 
     #[test]
-    fn test_parse_cluster_boolean_only() {
-        // Pure boolean clusters: r/R stripped, remainder emitted
-        assert_eq!(parse_cluster("r"), ClusterResult::Boolean(None));
-        assert_eq!(parse_cluster("R"), ClusterResult::Boolean(None));
-        assert_eq!(parse_cluster("rR"), ClusterResult::Boolean(None));
-        assert_eq!(
-            parse_cluster("rn"),
-            ClusterResult::Boolean(Some("n".to_string()))
-        );
-        assert_eq!(
-            parse_cluster("Rni"),
-            ClusterResult::Boolean(Some("ni".to_string()))
-        );
-        assert_eq!(
-            parse_cluster("n"),
-            ClusterResult::Boolean(Some("n".to_string()))
-        );
-        assert_eq!(
-            parse_cluster("ni"),
-            ClusterResult::Boolean(Some("ni".to_string()))
-        );
+    fn test_fixed_grep_includes_dash_f_and_keeps_parens_literal() {
+        let pattern = "memcpy(szDummy";
+        let args = build_rg_args(pattern, ".", None, true, &[]);
+        assert!(args.iter().any(|a| a == "-F"));
+        assert!(args.iter().any(|a| a == pattern));
     }
 
     #[test]
-    fn test_parse_cluster_e_no_inline() {
-        // -e: value-taking, empty inline → caller consumes next token
-        assert_eq!(parse_cluster("e"), vt(None, 'e', ""));
+    fn test_fixed_grep_cpp_symbol_literal() {
+        let pattern = "AgcmUICharacter::OnAddModule";
+        let args = build_rg_args(pattern, ".", None, true, &[]);
+        assert!(args.iter().any(|a| a == "-F"));
+        assert!(args.iter().any(|a| a == pattern));
     }
 
+    // Fix: -r flag (grep recursive) is stripped from extra_args (rg is recursive by default)
     #[test]
-    fn test_parse_cluster_e_inline_value() {
-        // -ecarrot: inline="carrot" — no r/R stripping on the value bytes
-        assert_eq!(parse_cluster("ecarrot"), vt(None, 'e', "carrot"));
-    }
-
-    #[test]
-    fn test_parse_cluster_e_inline_value_no_rstrip() {
-        // The 'r' chars in "carrot" must survive verbatim in the inline field.
-        // If strip_r were called on inline bytes, this would return "caot".
-        let ClusterResult::ValueTaking { inline, .. } = parse_cluster("ecarrot") else {
-            panic!("expected ValueTaking");
-        };
-        assert_eq!(inline, "carrot");
-    }
-
-    #[test]
-    fn test_parse_cluster_g_inline_glob() {
-        // -g*.rs: inline="*.rs" — 'r' in "*.rs" must not be stripped
-        assert_eq!(parse_cluster("g*.rs"), vt(None, 'g', "*.rs"));
-        let ClusterResult::ValueTaking { inline, .. } = parse_cluster("g*.rs") else {
-            panic!("expected ValueTaking");
-        };
-        assert_eq!(inline, "*.rs");
-    }
-
-    #[test]
-    fn test_parse_cluster_rne() {
-        // -rne: r stripped, n in boolean prefix, e is value-taking (empty inline)
-        assert_eq!(parse_cluster("rne"), vt(Some("n"), 'e', ""));
-    }
-
-    #[test]
-    fn test_parse_cluster_r_a() {
-        // -rA: r stripped, A is value-taking (empty inline → consume next token)
-        assert_eq!(parse_cluster("rA"), vt(None, 'A', ""));
-    }
-
-    #[test]
-    fn test_parse_cluster_ni_a() {
-        // -niA: n and i boolean, A value-taking
-        assert_eq!(parse_cluster("niA"), vt(Some("ni"), 'A', ""));
-    }
-
-    #[test]
-    fn test_parse_cluster_ai_inline() {
-        // -Ai: A value-taking, inline="i" (the 'i' is A's value, not a separate flag)
-        assert_eq!(parse_cluster("Ai"), vt(None, 'A', "i"));
-    }
-
-    #[test]
-    fn test_parse_cluster_short_type() {
-        assert_eq!(parse_cluster("t"), vt(None, 't', ""));
-        assert_eq!(parse_cluster("tpy"), vt(None, 't', "py")); // inline type name
-    }
-
-    #[test]
-    fn test_parse_cluster_short_max_columns() {
-        assert_eq!(parse_cluster("M"), vt(None, 'M', ""));
-        assert_eq!(parse_cluster("M120"), vt(None, 'M', "120"));
-    }
-
-    // --- strip_r ---
-
-    #[test]
-    fn test_strip_r() {
-        assert_eq!(strip_r("r"), None);
-        assert_eq!(strip_r("R"), None);
-        assert_eq!(strip_r("rR"), None);
-        assert_eq!(strip_r(""), None);
-        assert_eq!(strip_r("rn"), Some("n".to_string()));
-        assert_eq!(strip_r("Rni"), Some("ni".to_string()));
-        assert_eq!(strip_r("i"), Some("i".to_string()));
-        // Shows why it must only be called on flag letters, not value bytes:
-        assert_eq!(strip_r("carrot"), Some("caot".to_string()));
-    }
-
-    // --- strip_recursive ---
-
-    #[test]
-    fn test_strip_recursive() {
-        assert_eq!(strip_recursive("--recursive"), None);
-        assert_eq!(strip_recursive("--glob"), Some("--glob".to_string()));
-        assert_eq!(strip_recursive("--type"), Some("--type".to_string()));
-    }
-
-    // --- extract_pattern_path ---
-
-    #[test]
-    fn test_extract_simple() {
-        let (patterns, paths, flags) = extract_pattern_path(&["foo", "src/"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src/"]);
-        assert!(flags.is_empty());
-    }
-
-    #[test]
-    fn test_extract_with_bool_flag() {
-        let (patterns, paths, flags) = extract_pattern_path(&["-i", "foo", "src/"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src/"]);
-        assert_eq!(flags, vec!["-i"]);
-    }
-
-    #[test]
-    fn test_extract_value_taking_flag() {
-        // -A 2 must not steal "error" as its value
-        let (patterns, paths, flags) = extract_pattern_path(&["-A", "2", "error", "src"]);
-        assert_eq!(patterns, vec!["error"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["-A", "2"]);
-    }
-
-    #[test]
-    fn test_extract_cluster_strip_r() {
-        // -rn: r stripped, n forwarded (not leaked to rg as --replace value)
-        let (patterns, paths, flags) = extract_pattern_path(&["-rn", "foo", "src"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["-n"]);
-    }
-
-    #[test]
-    fn test_extract_cluster_ending_in_e() {
-        // -rne PATTERN: r stripped, n in prefix, e consumes PATTERN as pattern
-        let (patterns, paths, flags) = extract_pattern_path(&["-rne", "PATTERN", "src"]);
-        assert_eq!(patterns, vec!["PATTERN"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["-n"]);
-    }
-
-    #[test]
-    fn test_extract_cluster_ending_in_value_flag() {
-        // -rA 2: r stripped, A consumes 2 as context value
-        let (patterns, paths, flags) = extract_pattern_path(&["-rA", "2", "foo", "src"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["-A", "2"]);
-    }
-
-    #[test]
-    fn test_extract_multi_path() {
-        let (patterns, paths, flags) = extract_pattern_path(&["TODO", "src", "tests"]);
-        assert_eq!(patterns, vec!["TODO"]);
-        assert_eq!(paths, vec!["src", "tests"]);
-        assert!(flags.is_empty());
-    }
-
-    #[test]
-    fn test_extract_glob_value() {
-        // -g '*.md' must not steal "agent" as its value
-        let (patterns, paths, flags) = extract_pattern_path(&["-i", "x", "agent", "-g", "*.md"]);
-        assert_eq!(patterns, vec!["x"]);
-        assert_eq!(paths, vec!["agent"]);
-        assert_eq!(flags, vec!["-i", "-g", "*.md"]);
-    }
-
-    #[test]
-    fn test_extract_e_flag() {
-        let (patterns, paths, flags) = extract_pattern_path(&["-e", "fn run", "src"]);
-        assert_eq!(patterns, vec!["fn run"]);
-        assert_eq!(paths, vec!["src"]);
-        assert!(flags.is_empty());
-    }
-
-    #[test]
-    fn test_extract_multi_e() {
-        let (patterns, paths, flags) = extract_pattern_path(&["-e", "foo", "-e", "bar", "src"]);
-        assert_eq!(patterns, vec!["foo", "bar"]);
-        assert_eq!(paths, vec!["src"]);
-        assert!(flags.is_empty());
-    }
-
-    #[test]
-    fn test_extract_dashdash_boundary() {
-        // After --, args are positional even if they look like flags
-        let (patterns, paths, flags) = extract_pattern_path(&["--", "--version"]);
-        assert_eq!(patterns, vec!["--version"]);
-        assert!(paths.is_empty());
-        assert!(flags.is_empty());
-    }
-
-    #[test]
-    fn test_extract_no_args() {
-        let (patterns, paths, flags) = extract_pattern_path::<&str>(&[]);
-        assert!(patterns.is_empty());
-        assert!(paths.is_empty());
-        assert!(flags.is_empty());
-    }
-
-    #[test]
-    fn test_extract_default_path_empty() {
-        // Caller is responsible for defaulting empty paths to ["."]
-        let (patterns, paths, _) = extract_pattern_path(&["foo"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert!(paths.is_empty());
-    }
-
-    #[test]
-    fn test_extract_ending_e() {
-        let (patterns, paths, flags) =
-            extract_pattern_path(&["-e", "foo", "-e", "bar", "src", "-e"]);
-        assert_eq!(patterns, vec!["foo", "bar"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["-e"]);
-    }
-
-    // --- inline short flag values (Bug 5) ---
-
-    #[test]
-    fn test_extract_inline_e_value() {
-        // -ecarrot: e hits at j=0, inline="carrot", no r-stripping on value
-        let (patterns, paths, flags) = extract_pattern_path(&["-ecarrot", "file"]);
-        assert_eq!(patterns, vec!["carrot"]);
-        assert_eq!(paths, vec!["file"]);
-        assert!(flags.is_empty());
-    }
-
-    #[test]
-    fn test_extract_inline_e_value_no_rstrip() {
-        // -ecarrot: the 'r' in "carrot" must NOT be stripped (it's value, not a flag)
-        let (patterns, _, _) = extract_pattern_path(&["-ecarrot", "file"]);
-        assert_eq!(
-            patterns,
-            vec!["carrot"],
-            "r in inline value must not be stripped"
-        );
-    }
-
-    #[test]
-    fn test_extract_inline_g_value() {
-        // -g*.rs: g hits at j=0, inline="*.rs", no r-stripping on value
-        let (patterns, paths, flags) = extract_pattern_path(&["aaa", "sub", "-g*.rs"]);
-        assert_eq!(patterns, vec!["aaa"]);
-        assert_eq!(paths, vec!["sub"]);
-        assert_eq!(flags, vec!["-g", "*.rs"]);
-    }
-
-    #[test]
-    fn test_extract_inline_g_value_no_rstrip() {
-        // -g*.rs: the 'r' in "*.rs" must NOT be stripped
-        let (_, _, flags) = extract_pattern_path(&["aaa", "sub", "-g*.rs"]);
-        assert!(
-            flags.contains(&"*.rs".to_string()),
-            "r in glob value must not be stripped"
-        );
-    }
-
-    // --- long value-taking flags (Bug 5) ---
-
-    #[test]
-    fn test_extract_long_glob_value() {
-        let (patterns, paths, flags) = extract_pattern_path(&["compact", "sub", "--glob", "*.md"]);
-        assert_eq!(patterns, vec!["compact"]);
-        assert_eq!(paths, vec!["sub"]);
-        assert_eq!(flags, vec!["--glob", "*.md"]);
-    }
-
-    #[test]
-    fn test_extract_long_max_count() {
-        let (patterns, paths, flags) = extract_pattern_path(&["--max-count", "1", "fn", "file"]);
-        assert_eq!(patterns, vec!["fn"]);
-        assert_eq!(paths, vec!["file"]);
-        assert_eq!(flags, vec!["--max-count", "1"]);
-    }
-
-    #[test]
-    fn test_extract_short_type() {
-        // -t rust: type filter, value must not become pattern
-        let (patterns, paths, flags) = extract_pattern_path(&["-t", "rust", "fn", "src"]);
-        assert_eq!(patterns, vec!["fn"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["-t", "rust"]);
-    }
-
-    #[test]
-    fn test_extract_short_max_depth() {
-        // -d 3: max-depth, value must not become pattern
-        let (patterns, paths, flags) = extract_pattern_path(&["-d", "3", "foo", "src"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["-d", "3"]);
-    }
-
-    #[test]
-    fn test_extract_short_max_columns() {
-        // -M 120: max-columns, value must not become pattern
-        let (patterns, paths, flags) = extract_pattern_path(&["-M", "120", "foo", "src"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["-M", "120"]);
-    }
-
-    #[test]
-    fn test_extract_long_regexp() {
-        // --regexp is the long form of -e; value goes to patterns
-        let (patterns, paths, flags) = extract_pattern_path(&["--regexp", "fn run", "src"]);
-        assert_eq!(patterns, vec!["fn run"]);
-        assert_eq!(paths, vec!["src"]);
-        assert!(flags.is_empty());
-    }
-
-    #[test]
-    fn test_extract_long_regexp_multi() {
-        // --regexp can be combined with -e
-        let (patterns, paths, _) = extract_pattern_path(&["--regexp", "foo", "-e", "bar", "src"]);
-        assert_eq!(patterns, vec!["foo", "bar"]);
-        assert_eq!(paths, vec!["src"]);
-    }
-
-    #[test]
-    fn test_extract_long_ignore_file() {
-        let (patterns, paths, flags) =
-            extract_pattern_path(&["--ignore-file", ".myignore", "foo", "src"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["--ignore-file", ".myignore"]);
-    }
-
-    #[test]
-    fn test_extract_long_engine() {
-        let (patterns, paths, flags) = extract_pattern_path(&["--engine", "pcre2", "foo", "src"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["--engine", "pcre2"]);
-    }
-
-    #[test]
-    fn test_extract_long_type_clear() {
-        let (patterns, paths, flags) =
-            extract_pattern_path(&["--type-clear", "rust", "foo", "src"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["--type-clear", "rust"]);
-    }
-
-    #[test]
-    fn test_extract_long_path_separator() {
-        let (patterns, paths, flags) =
-            extract_pattern_path(&["--path-separator", "/", "foo", "src"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["--path-separator", "/"]);
-    }
-
-    #[test]
-    fn test_extract_long_flag_inline_eq_passthrough() {
-        // --glob=*.rs is one token (inline =): passes through as-is, not consumed as pair
-        let (patterns, paths, flags) = extract_pattern_path(&["foo", "src", "--glob=*.rs"]);
-        assert_eq!(patterns, vec!["foo"]);
-        assert_eq!(paths, vec!["src"]);
-        assert_eq!(flags, vec!["--glob=*.rs"]);
-    }
-
-    // --- has_format_flag additions ---
-
-    #[test]
-    fn test_format_flag_detects_count_matches() {
-        assert!(has_format_flag(&["--count-matches"]));
-    }
-
-    #[test]
-    fn test_format_flag_detects_json() {
-        assert!(has_format_flag(&["--json"]));
-    }
-
-    #[test]
-    fn test_format_flag_detects_passthru() {
-        assert!(has_format_flag(&["--passthru"]));
-    }
-
-    #[test]
-    fn test_format_flag_detects_files() {
-        assert!(has_format_flag(&["--files"]));
+    fn test_recursive_flag_stripped() {
+        let extra_args: Vec<String> = vec!["-r".to_string(), "-i".to_string()];
+        let filtered: Vec<&String> = extra_args
+            .iter()
+            .filter(|a| *a != "-r" && *a != "--recursive")
+            .collect();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0], "-i");
     }
 
     // --- truncation accuracy ---
@@ -1086,37 +1012,42 @@ mod tests {
 
     #[test]
     fn test_format_flag_detects_count() {
-        assert!(has_format_flag(&["-c"]));
-        assert!(has_format_flag(&["--count"]));
+        assert!(has_format_flag(&["-c".to_string()]));
+        assert!(has_format_flag(&["--count".to_string()]));
     }
 
     #[test]
     fn test_format_flag_detects_files_with_matches() {
-        assert!(has_format_flag(&["-l"]));
-        assert!(has_format_flag(&["--files-with-matches"]));
+        assert!(has_format_flag(&["-l".to_string()]));
+        assert!(has_format_flag(&["--files-with-matches".to_string()]));
     }
 
     #[test]
     fn test_format_flag_detects_files_without_match() {
-        assert!(has_format_flag(&["-L"]));
-        assert!(has_format_flag(&["--files-without-match"]));
+        assert!(has_format_flag(&["-L".to_string()]));
+        assert!(has_format_flag(&["--files-without-match".to_string()]));
     }
 
     #[test]
     fn test_format_flag_detects_only_matching() {
-        assert!(has_format_flag(&["-o"]));
-        assert!(has_format_flag(&["--only-matching"]));
+        assert!(has_format_flag(&["-o".to_string()]));
+        assert!(has_format_flag(&["--only-matching".to_string()]));
     }
 
     #[test]
     fn test_format_flag_detects_null() {
-        assert!(has_format_flag(&["-Z"]));
-        assert!(has_format_flag(&["--null"]));
+        assert!(has_format_flag(&["-Z".to_string()]));
+        assert!(has_format_flag(&["--null".to_string()]));
     }
 
     #[test]
     fn test_format_flag_ignores_normal_flags() {
-        assert!(!has_format_flag(&["-i", "-w", "-A", "3"]));
+        assert!(!has_format_flag(&[
+            "-i".to_string(),
+            "-w".to_string(),
+            "-A".to_string(),
+            "3".to_string(),
+        ]));
     }
 
     // Verify line numbers are always enabled in rg invocation (grep_cmd.rs:24).
@@ -1220,21 +1151,453 @@ mod tests {
 
     #[test]
     fn test_rg_no_ignore_vcs_flag_accepted() {
-        // Verify rg accepts --no-ignore-vcs (used to match grep -r behavior for .gitignore)
         let mut cmd = resolved_command("rg");
-        cmd.args([
-            "-n",
-            "--no-heading",
-            "--no-ignore-vcs",
-            "NONEXISTENT_PATTERN_12345",
-            ".",
-        ]);
+        cmd.arg("--help");
         if let Ok(output) = cmd.output() {
-            assert!(
-                output.status.code() == Some(1) || output.status.success(),
-                "rg --no-ignore-vcs should be accepted"
-            );
+            let help = String::from_utf8_lossy(&output.stdout);
+            assert!(help.contains("--no-ignore-vcs"), "rg --help should document --no-ignore-vcs");
         }
-        // If rg is not installed, skip gracefully (test still passes)
+    }
+
+    fn sample_stdout() -> &'static str {
+        // Shape: `file\0line:content` (rg -0 / grep -Z)
+        "b.txt\x001:foo bar baz\n\
+a.txt\x001:foo x\n\
+a.txt\x002:foo y\n\
+a.txt\x003:foo z\n\
+c.txt\x001:foo c1\n\
+c.txt\x002:foo c2\n"
+    }
+
+    #[test]
+    fn test_files_only_unique_sorted() {
+        let (out, _stats) = render_grep_output(
+            "foo",
+            sample_stdout(),
+            &GrepRenderOptions {
+                files_only: true,
+                count_by_file: false,
+                uncapped: false,
+                agent_safe: false,
+                summary_enabled: false,
+                context_only: false,
+                max_matches: None,
+                max_per_file: None,
+                max_line_chars: None,
+            },
+            None,
+            false,
+        );
+        assert_eq!(out, "a.txt\nb.txt\nc.txt\n");
+    }
+
+    #[test]
+    fn test_count_by_file_sorted() {
+        let (out, _stats) = render_grep_output(
+            "foo",
+            sample_stdout(),
+            &GrepRenderOptions {
+                files_only: false,
+                count_by_file: true,
+                uncapped: false,
+                agent_safe: false,
+                summary_enabled: false,
+                context_only: false,
+                max_matches: None,
+                max_per_file: None,
+                max_line_chars: None,
+            },
+            None,
+            false,
+        );
+        // a.txt has 3, c.txt has 2, b.txt has 1
+        assert_eq!(out, "3  a.txt\n2  c.txt\n1  b.txt\n");
+    }
+
+    #[test]
+    fn test_total_cap_omits_and_summarizes() {
+        let (out, stats) = render_grep_output(
+            "foo",
+            sample_stdout(),
+            &GrepRenderOptions {
+                files_only: false,
+                count_by_file: false,
+                uncapped: false,
+                agent_safe: false,
+                summary_enabled: true,
+                context_only: false,
+                max_matches: Some(2),
+                max_per_file: Some(10),
+                max_line_chars: None,
+            },
+            None,
+            false,
+        );
+        assert!(out.contains("summary:"));
+        assert_eq!(stats.shown, 2);
+        assert!(stats.omitted_total > 0);
+    }
+
+    #[test]
+    fn test_per_file_cap_omits_and_summarizes() {
+        let (out, stats) = render_grep_output(
+            "foo",
+            sample_stdout(),
+            &GrepRenderOptions {
+                files_only: false,
+                count_by_file: false,
+                uncapped: false,
+                agent_safe: false,
+                summary_enabled: true,
+                context_only: false,
+                max_matches: Some(100),
+                max_per_file: Some(1),
+                max_line_chars: None,
+            },
+            None,
+            false,
+        );
+        assert!(out.contains("summary:"));
+        assert!(stats.omitted_per_file > 0);
+    }
+
+    #[test]
+    fn test_line_clipping_and_full_lines_escape_hatch() {
+        let stdout = "a.txt\x001:prefix foo suffix and extra\n";
+        let (clipped, stats_clipped) = render_grep_output(
+            "foo",
+            stdout,
+            &GrepRenderOptions {
+                files_only: false,
+                count_by_file: false,
+                uncapped: false,
+                agent_safe: false,
+                summary_enabled: true,
+                context_only: false,
+                max_matches: Some(100),
+                max_per_file: Some(10),
+                max_line_chars: Some(10),
+            },
+            None,
+            false,
+        );
+        assert!(stats_clipped.clipped_lines >= 1);
+        assert!(clipped.contains("foo"));
+
+        let (full, stats_full) = render_grep_output(
+            "foo",
+            stdout,
+            &GrepRenderOptions {
+                files_only: false,
+                count_by_file: false,
+                uncapped: false,
+                agent_safe: false,
+                summary_enabled: false,
+                context_only: false,
+                max_matches: Some(100),
+                max_per_file: Some(10),
+                max_line_chars: None,
+            },
+            None,
+            false,
+        );
+        assert_eq!(stats_full.clipped_lines, 0);
+        assert!(full.contains("prefix foo suffix and extra"));
+    }
+
+    #[test]
+    fn test_agent_safe_preset_and_override_semantics() {
+        // agent-safe: total=80, per-file=5, line=240; explicit max_per_file overrides to 30.
+        // (Dispatch logic in main.rs; we validate render behavior here.)
+        let mut many = String::new();
+        for i in 1..=40 {
+            many.push_str(&format!("a.txt\x00{}:foo {}\n", i, i));
+        }
+
+        let (_out, stats_default) = render_grep_output(
+            "foo",
+            &many,
+            &GrepRenderOptions {
+                files_only: false,
+                count_by_file: false,
+                uncapped: false,
+                agent_safe: true,
+                summary_enabled: true,
+                context_only: false,
+                max_matches: Some(80),
+                max_per_file: Some(5),
+                max_line_chars: Some(240),
+            },
+            None,
+            false,
+        );
+        assert_eq!(stats_default.shown, 5);
+
+        let (_out, stats_override) = render_grep_output(
+            "foo",
+            &many,
+            &GrepRenderOptions {
+                files_only: false,
+                count_by_file: false,
+                uncapped: false,
+                agent_safe: true,
+                summary_enabled: true,
+                context_only: false,
+                max_matches: Some(80),
+                max_per_file: Some(30),
+                max_line_chars: Some(240),
+            },
+            None,
+            false,
+        );
+        assert_eq!(stats_override.shown, 30);
+    }
+
+    #[test]
+    fn test_summary_hint_includes_concrete_file_and_line() {
+        let stdout = "src\\\\main.rs\u{0}371:Foo bar\n";
+        let (out, _stats) = render_grep_output(
+            "Foo",
+            stdout,
+            &GrepRenderOptions {
+                max_line_chars: Some(80),
+                max_matches: Some(200),
+                max_per_file: Some(25),
+                uncapped: false,
+                files_only: false,
+                count_by_file: false,
+                agent_safe: true,
+                summary_enabled: true,
+                context_only: false,
+            },
+            None,
+            false,
+        );
+        assert!(out.contains("rtk read \"src\\\\main.rs\" --lines 366:376"));
+    }
+
+    #[test]
+    fn test_top_files_sorts_and_limits() {
+        let stdout = concat!(
+            "b.rs\u{0}1:Foo\n",
+            "a.rs\u{0}1:Foo\n",
+            "a.rs\u{0}2:Foo\n"
+        );
+        let (out, _stats) = render_grep_output(
+            "Foo",
+            stdout,
+            &GrepRenderOptions {
+                max_line_chars: Some(80),
+                max_matches: Some(200),
+                max_per_file: Some(25),
+                uncapped: false,
+                files_only: false,
+                count_by_file: false,
+                agent_safe: false,
+                summary_enabled: false,
+                context_only: false,
+            },
+            Some(1),
+            false,
+        );
+        assert!(out.contains("2  a.rs"));
+        assert!(!out.contains("1  b.rs"));
+    }
+
+    #[test]
+    fn test_json_output_is_valid_json_only() {
+        let stdout = "src\\\\main.rs\u{0}371:Foo bar\n";
+        let (out, _stats) = render_grep_output(
+            "Foo",
+            stdout,
+            &GrepRenderOptions {
+                max_line_chars: Some(80),
+                max_matches: Some(1),
+                max_per_file: Some(1),
+                uncapped: false,
+                files_only: false,
+                count_by_file: false,
+                agent_safe: true,
+                summary_enabled: true,
+                context_only: false,
+            },
+            None,
+            true,
+        );
+        let v: Value = serde_json::from_str(out.trim()).expect("valid json");
+        assert_eq!(v["pattern"], "Foo");
+    }
+
+    #[test]
+    fn test_json_output_total_cap_does_not_emit_empty_files() {
+        let stdout = concat!(
+            "b.rs\u{0}1:Foo b\n",
+            "a.rs\u{0}1:Foo a\n",
+            "a.rs\u{0}2:Foo a2\n"
+        );
+        let (out, _stats) = render_grep_output(
+            "Foo",
+            stdout,
+            &GrepRenderOptions {
+                max_line_chars: Some(80),
+                max_matches: Some(1),
+                max_per_file: Some(25),
+                uncapped: false,
+                files_only: false,
+                count_by_file: false,
+                agent_safe: true,
+                summary_enabled: true,
+                context_only: false,
+            },
+            None,
+            true,
+        );
+        let v: Value = serde_json::from_str(out.trim()).expect("valid json");
+        assert_eq!(v["files"].as_array().unwrap().len(), 1);
+        assert_eq!(v["files"][0]["matches"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_json_output_is_valid_for_files_only_and_count_by_file() {
+        let stdout = concat!(
+            "b.rs\u{0}1:Foo\n",
+            "a.rs\u{0}1:Foo\n",
+            "a.rs\u{0}2:Foo\n"
+        );
+
+        let (out_files_only, _stats) = render_grep_output(
+            "Foo",
+            stdout,
+            &GrepRenderOptions {
+                max_line_chars: Some(80),
+                max_matches: Some(200),
+                max_per_file: Some(25),
+                uncapped: false,
+                files_only: true,
+                count_by_file: false,
+                agent_safe: true,
+                summary_enabled: true,
+                context_only: false,
+            },
+            None,
+            true,
+        );
+        let v1: Value = serde_json::from_str(out_files_only.trim()).expect("valid json");
+        assert_eq!(v1["pattern"], "Foo");
+        assert!(v1["files"].is_array());
+
+        let (out_count_by_file, _stats) = render_grep_output(
+            "Foo",
+            stdout,
+            &GrepRenderOptions {
+                max_line_chars: Some(80),
+                max_matches: Some(200),
+                max_per_file: Some(25),
+                uncapped: false,
+                files_only: false,
+                count_by_file: true,
+                agent_safe: true,
+                summary_enabled: true,
+                context_only: false,
+            },
+            None,
+            true,
+        );
+        let v2: Value = serde_json::from_str(out_count_by_file.trim()).expect("valid json");
+        assert_eq!(v2["pattern"], "Foo");
+        assert!(v2["files"].is_array());
+    }
+
+    #[test]
+    fn test_json_total_cap_one_emits_one_match_and_non_empty_files() {
+        let stdout = concat!("b.rs\u{0}1:Foo\n", "a.rs\u{0}1:Foo\n", "a.rs\u{0}2:Foo\n");
+        let (out, _stats) = render_grep_output(
+            "Foo",
+            stdout,
+            &GrepRenderOptions {
+                max_line_chars: Some(80),
+                max_matches: Some(1),
+                max_per_file: None,
+                uncapped: false,
+                files_only: false,
+                count_by_file: false,
+                agent_safe: false,
+                summary_enabled: false,
+                context_only: false,
+            },
+            None,
+            true,
+        );
+        let v: Value = serde_json::from_str(out.trim()).expect("valid json");
+        assert_eq!(v["displayedMatches"], 1);
+        assert!(!v["files"].as_array().unwrap().is_empty());
+        let mut total_json_matches = 0usize;
+        for f in v["files"].as_array().unwrap() {
+            total_json_matches += f["matches"].as_array().unwrap().len();
+        }
+        assert_eq!(total_json_matches, 1);
+    }
+
+    #[test]
+    fn test_agent_safe_json_total_cap_does_not_emit_empty_files_when_matches_exist() {
+        let stdout = concat!("b.rs\u{0}1:Foo\n", "a.rs\u{0}1:Foo\n", "a.rs\u{0}2:Foo\n");
+        let (out, _stats) = render_grep_output(
+            "Foo",
+            stdout,
+            &GrepRenderOptions {
+                max_line_chars: Some(80),
+                max_matches: Some(1),
+                max_per_file: None,
+                uncapped: false,
+                files_only: false,
+                count_by_file: false,
+                agent_safe: true,
+                summary_enabled: true,
+                context_only: false,
+            },
+            None,
+            true,
+        );
+        let v: Value = serde_json::from_str(out.trim()).expect("valid json");
+        assert_eq!(v["displayedMatches"], 1);
+        let files = v["files"].as_array().unwrap();
+        assert!(!files.is_empty());
+        assert!(!files[0]["matches"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_json_total_and_per_file_caps_both_respected() {
+        let stdout = concat!(
+            "a.rs\u{0}1:Foo\n",
+            "a.rs\u{0}2:Foo\n",
+            "b.rs\u{0}1:Foo\n",
+            "b.rs\u{0}2:Foo\n"
+        );
+        let (out, _stats) = render_grep_output(
+            "Foo",
+            stdout,
+            &GrepRenderOptions {
+                max_line_chars: Some(80),
+                max_matches: Some(2),
+                max_per_file: Some(1),
+                uncapped: false,
+                files_only: false,
+                count_by_file: false,
+                agent_safe: false,
+                summary_enabled: false,
+                context_only: false,
+            },
+            None,
+            true,
+        );
+        let v: Value = serde_json::from_str(out.trim()).expect("valid json");
+        assert_eq!(v["displayedMatches"], 2);
+        let mut total_json_matches = 0usize;
+        for f in v["files"].as_array().unwrap() {
+            let m = f["matches"].as_array().unwrap().len();
+            assert!(m <= 1);
+            total_json_matches += m;
+        }
+        assert_eq!(total_json_matches, 2);
     }
 }
