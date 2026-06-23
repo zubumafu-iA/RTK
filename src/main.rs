@@ -103,8 +103,14 @@ enum Commands {
         #[arg(short, long, conflicts_with = "tail_lines")]
         max_lines: Option<usize>,
         /// Keep only last N lines
-        #[arg(long, conflicts_with = "max_lines")]
+        #[arg(long, conflicts_with = "max_lines", conflicts_with = "offset")]
         tail_lines: Option<usize>,
+        /// Start reading from line N (1-based); combine with --max-lines for windowed reads
+        #[arg(long, conflicts_with = "tail_lines")]
+        offset: Option<usize>,
+        /// Exact line count to read from the current position (no smart truncation); combine with --offset for a precise window
+        #[arg(long, conflicts_with = "tail_lines")]
+        limit: Option<usize>,
         /// Show line numbers
         #[arg(short = 'n', long)]
         line_numbers: bool,
@@ -1503,6 +1509,8 @@ fn run_cli() -> Result<i32> {
             level,
             max_lines,
             tail_lines,
+            offset,
+            limit,
             line_numbers,
         } => {
             let mut had_error = false;
@@ -1514,13 +1522,23 @@ fn run_cli() -> Result<i32> {
                         continue;
                     }
                     stdin_seen = true;
-                    read::run_stdin(level, max_lines, tail_lines, line_numbers, cli.verbose)
+                    read::run_stdin(
+                        level,
+                        max_lines,
+                        tail_lines,
+                        offset,
+                        limit,
+                        line_numbers,
+                        cli.verbose,
+                    )
                 } else {
                     read::run(
                         file,
                         level,
                         max_lines,
                         tail_lines,
+                        offset,
+                        limit,
                         line_numbers,
                         cli.verbose,
                     )
