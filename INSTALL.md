@@ -174,6 +174,39 @@ rtk init --show
 # Should show: ✅ Hook: ... (thin delegator, up to date)
 ```
 
+## Other AI Agents
+
+### Kimi Code CLI
+
+```bash
+rtk init -g --agent kimi
+```
+
+Installs a global `PreToolUse` hook for Kimi Code CLI. RTK writes:
+
+- `~/.kimi-code/RTK.md` — slim awareness instructions for the agent
+- `~/.kimi-code/instructions.md` — adds an `@RTK.md` reference
+- `~/.kimi-code/config.toml` — registers the hook
+
+Example generated `~/.kimi-code/config.toml`:
+
+```toml
+[hooks]
+PreToolUse = [
+  { matcher = "Bash", type = "command", command = "rtk hook kimi" }
+]
+```
+
+Restart Kimi Code CLI. On every Bash tool call, Kimi sends the PreToolUse payload to `rtk hook kimi`, which denies the original command and returns `updatedInput` containing the RTK-rewritten command.
+
+Uninstall:
+
+```bash
+rtk init -g --uninstall --agent kimi
+```
+
+Removes `~/.kimi-code/RTK.md`, the `@RTK.md` reference, and the RTK hook entry from `~/.kimi-code/config.toml`.
+
 ## Common User Flows
 
 ### First-Time User (Recommended)

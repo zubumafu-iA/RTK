@@ -5,6 +5,16 @@ All notable changes to rtk (Rust Token Killer) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Features
+
+* **kimi:** add Kimi Code CLI integration ([0473ca3](https://github.com/rtk-ai/rtk/commit/0473ca3))
+  * New `rtk init --agent kimi` global installer
+  * New `rtk hook kimi` PreToolUse hook
+  * Reuses the Claude-compatible JSON protocol via a shared engine
+  * Writes `~/.kimi-code/RTK.md`, patches `instructions.md`, and registers the hook in `~/.kimi-code/config.toml`
+
 ## [0.42.4](https://github.com/rtk-ai/rtk/compare/v0.42.3...v0.42.4) (2026-06-12)
 
 

@@ -9,7 +9,8 @@ use tempfile::NamedTempFile;
 
 use crate::hooks::constants::{
     CONFIG_DIR, COPILOT_HOME_ENV, COPILOT_HOOK_FILE, COPILOT_INSTRUCTIONS_FILE, COPILOT_USER_DIR,
-    CURSOR_DIR, GEMINI_DIR, GITHUB_DIR, OPENCODE_PLUGIN_FILE, OPENCODE_SUBDIR, PLUGIN_SUBDIR,
+    CURSOR_DIR, GEMINI_DIR, GITHUB_DIR, KIMI_CONFIG_FILE, KIMI_DIR, KIMI_HOOK_COMMAND,
+    KIMI_INSTRUCTIONS_FILE, OPENCODE_PLUGIN_FILE, OPENCODE_SUBDIR, PLUGIN_SUBDIR,
 };
 
 use super::constants::{
@@ -30,6 +31,7 @@ const PI_PLUGIN: &str = include_str!("../../hooks/pi/rtk.ts");
 // Embedded slim RTK awareness instructions
 const RTK_SLIM: &str = include_str!("../../hooks/claude/rtk-awareness.md");
 const RTK_SLIM_CODEX: &str = include_str!("../../hooks/codex/rtk-awareness.md");
+const RTK_SLIM_KIMI: &str = include_str!("../../hooks/kimi/rtk-awareness.md");
 
 /// Template written by `rtk init` when no filters.toml exists yet.
 const FILTERS_TEMPLATE: &str = r#"# Project-local RTK filters — commit this file with your repo.
@@ -2775,6 +2777,399 @@ fn resolve_hermes_home_from_env(
     home_dir
         .map(|home| home.join(HERMES_DIR))
         .context("Cannot determine Hermes home directory. Set $HERMES_HOME or $HOME.")
+}
+
+// ─── Kimi Code CLI support ────────────────────────────────────────────
+
+/// Resolve Kimi config directory, honouring `KIMI_CODE_CONFIG_DIR` override.
+pub fn resolve_kimi_dir() -> Result<PathBuf> {
+    resolve_kimi_dir_from(
+        std::env::var_os("KIMI_CODE_CONFIG_DIR").map(PathBuf::from),
+        dirs::home_dir(),
+    )
+}
+
+fn resolve_kimi_dir_from(kimi_dir: Option<PathBuf>, home_dir: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = kimi_dir.filter(|path| !path.as_os_str().is_empty()) {
+        return Ok(path);
+    }
+    home_dir
+        .map(|home| home.join(KIMI_DIR))
+        .context("Cannot determine Kimi config directory. Set $KIMI_CODE_CONFIG_DIR or $HOME.")
+}
+
+/// Entry point for `rtk init -g --agent kimi`.
+pub fn run_kimi_mode(ctx: InitContext) -> Result<()> {
+    let InitContext { dry_run, .. } = ctx;
+    let kimi_dir = resolve_kimi_dir()?;
+
+    if !dry_run {
+        fs::create_dir_all(&kimi_dir).with_context(|| {
+            format!(
+                "Failed to create Kimi config directory: {}",
+                kimi_dir.display()
+            )
+        })?;
+    }
+
+    // 1. Write RTK.md slim awareness doc
+    let rtk_md_path = kimi_dir.join(RTK_MD);
+    write_if_changed(&rtk_md_path, RTK_SLIM_KIMI, RTK_MD, ctx)?;
+
+    // 2. Patch instructions.md with @RTK.md reference
+    let instructions_path = kimi_dir.join(KIMI_INSTRUCTIONS_FILE);
+    patch_kimi_instructions(&instructions_path, ctx)?;
+
+    // 3. Patch config.toml hook entry
+    patch_kimi_config(&kimi_dir, ctx)?;
+
+    // 4. Generate user-global filters template
+    generate_global_filters_template(ctx)?;
+
+    if dry_run {
+        print_dry_run_footer();
+    } else {
+        println!("\nRTK configured for Kimi Code CLI (global).\n");
+        println!("  Command:     {}", KIMI_HOOK_COMMAND);
+        println!("  RTK.md:      {}", rtk_md_path.display());
+        println!(
+            "  Config:      {}",
+            kimi_dir.join(KIMI_CONFIG_FILE).display()
+        );
+        println!("  Restart Kimi Code CLI. Test with: git status\n");
+    }
+
+    Ok(())
+}
+
+/// Patch Kimi instructions.md with an @RTK.md reference.
+fn patch_kimi_instructions(path: &Path, ctx: InitContext) -> Result<bool> {
+    let InitContext { verbose, dry_run } = ctx;
+    let content = if path.exists() {
+        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?
+    } else {
+        String::new()
+    };
+
+    if content.contains(RTK_MD_REF) {
+        if verbose > 0 {
+            eprintln!(
+                "{} reference already present in {}",
+                RTK_MD_REF,
+                path.display()
+            );
+        }
+        return Ok(false);
+    }
+
+    let new_content = if content.trim().is_empty() {
+        format!("{}\n", RTK_MD_REF)
+    } else {
+        format!("{}\n\n{}\n", content.trim(), RTK_MD_REF)
+    };
+
+    if dry_run {
+        println!(
+            "[dry-run] would add {} reference to {}: {}",
+            RTK_MD_REF,
+            KIMI_INSTRUCTIONS_FILE,
+            path.display()
+        );
+        if verbose > 0 {
+            println!("[dry-run] content:\n{}", new_content);
+        }
+        return Ok(true);
+    }
+
+    atomic_write(path, &new_content)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+
+    if verbose > 0 {
+        eprintln!("Added {} reference to {}", RTK_MD_REF, path.display());
+    }
+
+    Ok(true)
+}
+
+/// Patch `~/.kimi-code/config.toml` with the PreToolUse hook entry.
+fn patch_kimi_config(kimi_dir: &Path, ctx: InitContext) -> Result<()> {
+    let InitContext { verbose, dry_run } = ctx;
+    let config_path = kimi_dir.join(KIMI_CONFIG_FILE);
+
+    let existing = if config_path.exists() {
+        fs::read_to_string(&config_path)
+            .with_context(|| format!("Failed to read {}", config_path.display()))?
+    } else {
+        String::new()
+    };
+
+    let patched = patch_kimi_config_content(&existing, KIMI_HOOK_COMMAND);
+
+    if patched == existing {
+        if verbose > 0 {
+            eprintln!("{}: hook already present", config_path.display());
+        }
+        return Ok(());
+    }
+
+    if dry_run {
+        println!(
+            "[dry-run] would patch {}: {}",
+            KIMI_CONFIG_FILE,
+            config_path.display()
+        );
+        if verbose > 0 {
+            println!("[dry-run] content:\n{}", patched);
+        }
+        return Ok(());
+    }
+
+    atomic_write(&config_path, &patched)
+        .with_context(|| format!("Failed to write {}", config_path.display()))?;
+
+    if verbose > 0 {
+        eprintln!("Patched {}: {}", KIMI_CONFIG_FILE, config_path.display());
+    }
+
+    Ok(())
+}
+
+/// Insert or ensure the RTK hook entry is present in Kimi TOML config content.
+fn patch_kimi_config_content(existing: &str, hook_command: &str) -> String {
+    if existing.trim().is_empty() {
+        return format!(
+            "[hooks]\n{} = [\n  {{ matcher = \"Bash\", type = \"command\", command = \"{}\" }}\n]\n",
+            PRE_TOOL_USE_KEY, hook_command
+        );
+    }
+
+    let mut root: toml::Value = match toml::from_str(existing) {
+        Ok(v) => v,
+        Err(_) => {
+            let mut fallback = toml::Value::Table(toml::Table::new());
+            insert_kimi_hook_entry(&mut fallback, hook_command);
+            return toml::to_string_pretty(&fallback).unwrap_or_else(|_| existing.to_string());
+        }
+    };
+
+    if hook_already_present_kimi(&root, hook_command) {
+        return existing.to_string();
+    }
+
+    insert_kimi_hook_entry(&mut root, hook_command);
+    toml::to_string_pretty(&root).unwrap_or_else(|_| existing.to_string())
+}
+
+fn hook_already_present_kimi(root: &toml::Value, hook_command: &str) -> bool {
+    let hooks = match root.get("hooks") {
+        Some(toml::Value::Table(t)) => t,
+        _ => return false,
+    };
+
+    let pre_tool_use = match hooks.get(PRE_TOOL_USE_KEY) {
+        Some(toml::Value::Array(arr)) => arr,
+        _ => return false,
+    };
+
+    pre_tool_use.iter().any(|entry| match entry {
+        toml::Value::Table(table) => {
+            let command_matches = table
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c == hook_command || c == CLAUDE_HOOK_COMMAND);
+            let hooks_match = table
+                .get("hooks")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|h| {
+                        h.get("command")
+                            .and_then(|c| c.as_str())
+                            .is_some_and(|c| c == hook_command || c == CLAUDE_HOOK_COMMAND)
+                    })
+                });
+            command_matches || hooks_match
+        }
+        _ => false,
+    })
+}
+
+fn insert_kimi_hook_entry(root: &mut toml::Value, hook_command: &str) {
+    if !root.is_table() {
+        *root = toml::Value::Table(toml::Table::new());
+    }
+    let table = root.as_table_mut().expect("root is a table");
+
+    let hooks = table
+        .entry("hooks")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .expect("hooks value is a table");
+
+    let pre_tool_use = hooks
+        .entry(PRE_TOOL_USE_KEY)
+        .or_insert_with(|| toml::Value::Array(Vec::new()))
+        .as_array_mut()
+        .expect("PreToolUse value is an array");
+
+    let mut entry = toml::Table::new();
+    entry.insert(
+        "matcher".to_string(),
+        toml::Value::String("Bash".to_string()),
+    );
+    entry.insert(
+        "type".to_string(),
+        toml::Value::String("command".to_string()),
+    );
+    entry.insert(
+        "command".to_string(),
+        toml::Value::String(hook_command.to_string()),
+    );
+    pre_tool_use.push(toml::Value::Table(entry));
+}
+
+/// Remove Kimi Code CLI RTK artifacts.
+pub fn uninstall_kimi(ctx: InitContext) -> Result<()> {
+    let InitContext { verbose, dry_run } = ctx;
+    let kimi_dir = match resolve_kimi_dir() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("Kimi Code CLI config directory not found (nothing to remove)");
+            return Ok(());
+        }
+    };
+
+    let mut removed = Vec::new();
+
+    // 1. Remove RTK.md
+    let rtk_md_path = kimi_dir.join(RTK_MD);
+    if rtk_md_path.exists() {
+        if dry_run {
+            println!("[dry-run] would remove RTK.md: {}", rtk_md_path.display());
+        } else {
+            fs::remove_file(&rtk_md_path)
+                .with_context(|| format!("Failed to remove RTK.md: {}", rtk_md_path.display()))?;
+        }
+        removed.push(format!("RTK.md: {}", rtk_md_path.display()));
+    }
+
+    // 2. Remove @RTK.md reference from instructions.md
+    let instructions_path = kimi_dir.join(KIMI_INSTRUCTIONS_FILE);
+    if instructions_path.exists() {
+        let content = fs::read_to_string(&instructions_path)
+            .with_context(|| format!("Failed to read {}", instructions_path.display()))?;
+
+        if content.contains(RTK_MD_REF) {
+            let new_content = content
+                .lines()
+                .filter(|line| !line.trim().starts_with(RTK_MD_REF))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let cleaned = clean_double_blanks(&new_content);
+
+            if dry_run {
+                println!(
+                    "[dry-run] would remove @RTK.md reference from {}: {}",
+                    KIMI_INSTRUCTIONS_FILE,
+                    instructions_path.display()
+                );
+            } else {
+                atomic_write(&instructions_path, &cleaned)
+                    .with_context(|| format!("Failed to write {}", instructions_path.display()))?;
+            }
+            removed.push(format!(
+                "{}: removed @RTK.md reference",
+                KIMI_INSTRUCTIONS_FILE
+            ));
+        }
+    }
+
+    // 3. Remove hook entry from config.toml
+    let config_path = kimi_dir.join(KIMI_CONFIG_FILE);
+    if config_path.exists() {
+        let content = fs::read_to_string(&config_path)
+            .with_context(|| format!("Failed to read {}", config_path.display()))?;
+
+        if let Ok(mut root) = toml::from_str::<toml::Value>(&content) {
+            if remove_kimi_hook_entry(&mut root, KIMI_HOOK_COMMAND) {
+                if dry_run {
+                    println!(
+                        "[dry-run] would remove RTK hook from {}: {}",
+                        KIMI_CONFIG_FILE,
+                        config_path.display()
+                    );
+                } else {
+                    let serialized =
+                        toml::to_string_pretty(&root).unwrap_or_else(|_| content.clone());
+                    atomic_write(&config_path, &serialized)
+                        .with_context(|| format!("Failed to write {}", config_path.display()))?;
+                }
+                removed.push(format!("{}: removed RTK hook entry", KIMI_CONFIG_FILE));
+            }
+        }
+    }
+
+    if removed.is_empty() {
+        println!("RTK Kimi Code CLI support was not installed (nothing to remove)");
+    } else {
+        let header = if dry_run {
+            "[dry-run] would uninstall RTK for Kimi Code CLI:"
+        } else {
+            "RTK uninstalled for Kimi Code CLI:"
+        };
+        println!("{}", header);
+        for item in &removed {
+            println!("  - {}", item);
+        }
+        if !dry_run {
+            println!("\nRestart Kimi Code CLI to apply changes.");
+        }
+    }
+
+    if dry_run {
+        print_dry_run_footer();
+    }
+
+    if verbose > 0 && !removed.is_empty() {
+        eprintln!("Kimi Code CLI artifacts removed");
+    }
+
+    Ok(())
+}
+
+fn remove_kimi_hook_entry(root: &mut toml::Value, hook_command: &str) -> bool {
+    let hooks = match root.get_mut("hooks") {
+        Some(toml::Value::Table(t)) => t,
+        _ => return false,
+    };
+
+    let pre_tool_use = match hooks.get_mut(PRE_TOOL_USE_KEY) {
+        Some(toml::Value::Array(arr)) => arr,
+        _ => return false,
+    };
+
+    let original_len = pre_tool_use.len();
+    pre_tool_use.retain(|entry| !match entry {
+        toml::Value::Table(table) => {
+            let command_matches = table
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c == hook_command || c.contains(REWRITE_HOOK_FILE));
+            let hooks_match = table
+                .get("hooks")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|h| {
+                        h.get("command")
+                            .and_then(|c| c.as_str())
+                            .is_some_and(|c| c == hook_command || c.contains(REWRITE_HOOK_FILE))
+                    })
+                });
+            command_matches || hooks_match
+        }
+        _ => false,
+    });
+
+    pre_tool_use.len() < original_len
 }
 
 fn codex_rtk_md_ref(codex_dir: &Path) -> String {
@@ -6888,5 +7283,101 @@ mod tests {
             "Hook config must not be written when the upsert aborts: {}",
             hook_path.display()
         );
+    }
+
+    // --- Kimi Code CLI support tests ---
+
+    #[test]
+    fn test_resolve_kimi_dir_prefers_env() {
+        let temp = TempDir::new().unwrap();
+        let env_dir = temp.path().join("kimi-env");
+        let result = resolve_kimi_dir_from(Some(env_dir.clone()), Some(temp.path().to_path_buf()));
+        assert_eq!(result.unwrap(), env_dir);
+    }
+
+    #[test]
+    fn test_resolve_kimi_dir_falls_back_to_home() {
+        let temp = TempDir::new().unwrap();
+        let result = resolve_kimi_dir_from(None, Some(temp.path().to_path_buf()));
+        assert_eq!(result.unwrap(), temp.path().join(KIMI_DIR));
+    }
+
+    fn run_kimi_mode_at(kimi_dir: &Path, ctx: InitContext) -> Result<()> {
+        // Temporarily override KIMI_CODE_CONFIG_DIR so the function uses our temp dir
+        std::env::set_var("KIMI_CODE_CONFIG_DIR", kimi_dir.as_os_str());
+        let result = run_kimi_mode(ctx);
+        std::env::remove_var("KIMI_CODE_CONFIG_DIR");
+        result
+    }
+
+    #[test]
+    fn test_kimi_mode_creates_artifacts() {
+        let temp = TempDir::new().unwrap();
+        let kimi_dir = temp.path().join(".kimi-code");
+
+        run_kimi_mode_at(&kimi_dir, InitContext::default()).unwrap();
+
+        assert!(kimi_dir.join(RTK_MD).exists());
+        assert!(kimi_dir.join(KIMI_INSTRUCTIONS_FILE).exists());
+        assert!(kimi_dir.join(KIMI_CONFIG_FILE).exists());
+
+        let config = fs::read_to_string(kimi_dir.join(KIMI_CONFIG_FILE)).unwrap();
+        assert!(config.contains("[hooks]"));
+        assert!(config.contains("PreToolUse"));
+        assert!(config.contains(KIMI_HOOK_COMMAND));
+
+        let instructions = fs::read_to_string(kimi_dir.join(KIMI_INSTRUCTIONS_FILE)).unwrap();
+        assert!(instructions.contains("@RTK.md"));
+    }
+
+    #[test]
+    fn test_kimi_mode_dry_run_writes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let kimi_dir = temp.path().join(".kimi-code");
+
+        let ctx = InitContext {
+            verbose: 0,
+            dry_run: true,
+        };
+        run_kimi_mode_at(&kimi_dir, ctx).unwrap();
+
+        assert!(!kimi_dir.exists());
+    }
+
+    #[test]
+    fn test_kimi_config_patch_idempotent() {
+        let existing = "";
+        let first = patch_kimi_config_content(existing, KIMI_HOOK_COMMAND);
+        let second = patch_kimi_config_content(&first, KIMI_HOOK_COMMAND);
+        assert_eq!(first, second);
+        assert!(first.contains(KIMI_HOOK_COMMAND));
+    }
+
+    #[test]
+    fn test_kimi_config_preserves_existing_keys() {
+        let existing = "theme = \"dark\"\n";
+        let patched = patch_kimi_config_content(existing, KIMI_HOOK_COMMAND);
+        assert!(patched.contains("theme = \"dark\""));
+        assert!(patched.contains("PreToolUse"));
+        assert!(patched.contains(KIMI_HOOK_COMMAND));
+    }
+
+    #[test]
+    fn test_kimi_uninstall_removes_artifacts() {
+        let temp = TempDir::new().unwrap();
+        let kimi_dir = temp.path().join(".kimi-code");
+
+        run_kimi_mode_at(&kimi_dir, InitContext::default()).unwrap();
+        assert!(kimi_dir.join(RTK_MD).exists());
+
+        std::env::set_var("KIMI_CODE_CONFIG_DIR", kimi_dir.as_os_str());
+        uninstall_kimi(InitContext::default()).unwrap();
+        std::env::remove_var("KIMI_CODE_CONFIG_DIR");
+
+        assert!(!kimi_dir.join(RTK_MD).exists());
+        let config = fs::read_to_string(kimi_dir.join(KIMI_CONFIG_FILE)).unwrap();
+        assert!(!config.contains(KIMI_HOOK_COMMAND));
+        let instructions = fs::read_to_string(kimi_dir.join(KIMI_INSTRUCTIONS_FILE)).unwrap();
+        assert!(!instructions.contains("@RTK.md"));
     }
 }
