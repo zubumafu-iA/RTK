@@ -95,12 +95,10 @@ fn no_match_matches_grep_n() {
     assert_eq_grep_n(&["zzz_no_match_xyz", &f]); // empty stdout, exit 1
 }
 
-// Regression guard for the `\|` semantics that an earlier fork build mis-handled
-// (it unconditionally rewrote `\|` → `|` before ripgrep, an over-translation that
-// broke `-E`/literal-pipe meaning). Upstream's engine-faithful path (grep runs
-// grep) makes each dialect correct; pin it so a future rewrite can't reintroduce
-// the over-match. In ERE, `\|` is a LITERAL pipe; in BRE (default), `\|` is GNU
-// alternation. Both must match `grep -n` exactly.
+// `\|` means different things per dialect, so it must never be rewritten before
+// the engine: in ERE (`-E`) it is a LITERAL pipe, in BRE (default) it is GNU
+// alternation, and under `-F` the whole pattern is literal. Pin each against
+// `grep -n` so any future pattern munging that breaks one dialect is caught.
 #[test]
 fn escaped_pipe_dialect_matches_grep_n() {
     let d = tempfile::tempdir().unwrap();
