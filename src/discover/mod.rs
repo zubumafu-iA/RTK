@@ -79,6 +79,7 @@ pub fn run(
     let mut rtk_disabled_cmds: HashMap<String, usize> = HashMap::new();
     let mut supported_map: HashMap<&'static str, SupportedBucket> = HashMap::new();
     let mut unsupported_map: HashMap<String, UnsupportedBucket> = HashMap::new();
+    let agent_status = report::AgentIntegrationStatus::detect();
 
     for session_path in &sessions {
         let extracted = match provider.extract_commands(session_path) {
@@ -181,7 +182,76 @@ pub fn run(
     }
 
     // Build report
-    let mut supported: Vec<SupportedEntry> = supported_map
+    let mut supported = build_supported_entries(
+        supported_map,
+        agent_status.claude_hook_installed,
+        &mut already_rtk,
+    );
+
+    // Sort by estimated savings descending
+    supported.sort_by_key(|b| std::cmp::Reverse(b.estimated_savings_tokens));
+
+    let mut unsupported: Vec<UnsupportedEntry> = unsupported_map
+        .into_iter()
+        .map(|(base, bucket)| UnsupportedEntry {
+            base_command: base,
+            count: bucket.count,
+            example: bucket.example,
+        })
+        .collect();
+
+    // Sort by count descending
+    unsupported.sort_by_key(|b| std::cmp::Reverse(b.count));
+
+    // Build RTK_DISABLED examples sorted by frequency (top 5)
+    let rtk_disabled_examples: Vec<String> = {
+        let mut sorted: Vec<_> = rtk_disabled_cmds.into_iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        sorted
+            .into_iter()
+            .take(5)
+            .map(|(cmd, count)| format!("{} ({}x)", cmd, count))
+            .collect()
+    };
+
+    let report = DiscoverReport {
+        sessions_scanned: sessions.len(),
+        total_commands,
+        already_rtk,
+        since_days,
+        supported,
+        unsupported,
+        parse_errors,
+        rtk_disabled_count,
+        rtk_disabled_examples,
+        agent_status,
+    };
+
+    match format {
+        "json" => println!("{}", report::format_json(&report)),
+        _ => print!("{}", report::format_text(&report, limit, verbose > 0)),
+    }
+
+    Ok(())
+}
+
+fn build_supported_entries(
+    supported_map: HashMap<&'static str, SupportedBucket>,
+    claude_hook_installed: bool,
+    already_rtk: &mut usize,
+) -> Vec<SupportedEntry> {
+    if claude_hook_installed {
+        // Claude Code stores the original Bash command in transcripts before
+        // the PreToolUse hook rewrite is applied. If the hook is configured,
+        // supported raw commands were covered at execution time rather than missed.
+        *already_rtk += supported_map
+            .values()
+            .map(|bucket| bucket.count)
+            .sum::<usize>();
+        return Vec::new();
+    }
+
+    supported_map
         .into_values()
         .map(|bucket| {
             // Pick the most common command as the display name
@@ -225,53 +295,7 @@ pub fn run(
                 rtk_status: status,
             }
         })
-        .collect();
-
-    // Sort by estimated savings descending
-    supported.sort_by_key(|b| std::cmp::Reverse(b.estimated_savings_tokens));
-
-    let mut unsupported: Vec<UnsupportedEntry> = unsupported_map
-        .into_iter()
-        .map(|(base, bucket)| UnsupportedEntry {
-            base_command: base,
-            count: bucket.count,
-            example: bucket.example,
-        })
-        .collect();
-
-    // Sort by count descending
-    unsupported.sort_by_key(|b| std::cmp::Reverse(b.count));
-
-    // Build RTK_DISABLED examples sorted by frequency (top 5)
-    let rtk_disabled_examples: Vec<String> = {
-        let mut sorted: Vec<_> = rtk_disabled_cmds.into_iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        sorted
-            .into_iter()
-            .take(5)
-            .map(|(cmd, count)| format!("{} ({}x)", cmd, count))
-            .collect()
-    };
-
-    let report = DiscoverReport {
-        sessions_scanned: sessions.len(),
-        total_commands,
-        already_rtk,
-        since_days,
-        supported,
-        unsupported,
-        parse_errors,
-        rtk_disabled_count,
-        rtk_disabled_examples,
-        agent_status: report::AgentIntegrationStatus::detect(),
-    };
-
-    match format {
-        "json" => println!("{}", report::format_json(&report)),
-        _ => print!("{}", report::format_text(&report, limit, verbose > 0)),
-    }
-
-    Ok(())
+        .collect()
 }
 
 /// Extract the subcommand from a command string (second word).
@@ -293,5 +317,48 @@ fn truncate_command(cmd: &str) -> String {
         0 => String::new(),
         1 => parts[0].to_string(),
         _ => format!("{} {}", parts[0], parts[1]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn supported_bucket(count: usize) -> SupportedBucket {
+        SupportedBucket {
+            rtk_equivalent: "rtk git",
+            category: "git",
+            count,
+            total_output_tokens: 120,
+            total_raw_output_tokens: 200,
+            command_counts: HashMap::from([("git status:Existing".to_string(), count)]),
+        }
+    }
+
+    #[test]
+    fn test_build_supported_entries_keeps_misses_without_claude_hook() {
+        let mut already_rtk = 2;
+        let entries = build_supported_entries(
+            HashMap::from([("rtk git", supported_bucket(3))]),
+            false,
+            &mut already_rtk,
+        );
+
+        assert_eq!(already_rtk, 2);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].count, 3);
+    }
+
+    #[test]
+    fn test_build_supported_entries_counts_hook_covered_commands_as_already_rtk() {
+        let mut already_rtk = 2;
+        let entries = build_supported_entries(
+            HashMap::from([("rtk git", supported_bucket(3))]),
+            true,
+            &mut already_rtk,
+        );
+
+        assert!(entries.is_empty());
+        assert_eq!(already_rtk, 5);
     }
 }
