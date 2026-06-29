@@ -1,11 +1,11 @@
 //! Detects whether RTK hooks are installed and warns if they are outdated.
 
 use super::constants::{
-    CLAUDE_HOOK_COMMAND, HOOKS_SUBDIR, PRE_TOOL_USE_KEY, REWRITE_HOOK_FILE, SETTINGS_JSON,
+    CLAUDE_DIR, CLAUDE_HOOK_COMMAND, CODEX_DIR, CODEX_HOOK_COMMAND, HOOKS_JSON, HOOKS_SUBDIR,
+    PRE_TOOL_USE_KEY, REWRITE_HOOK_FILE, SETTINGS_JSON, SETTINGS_LOCAL_JSON,
 };
-use super::init::resolve_claude_dir;
 use crate::core::constants::RTK_DATA_DIR;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const CURRENT_HOOK_VERSION: u8 = 3;
 const WARN_INTERVAL_SECS: u64 = 24 * 3600;
@@ -24,16 +24,21 @@ pub enum HookStatus {
 /// Return the current hook status without printing anything.
 /// Returns `Ok` if no Claude Code is detected (not applicable).
 pub fn status() -> HookStatus {
-    // Don't warn users who don't have Claude Code installed
-    let claude_dir = match resolve_claude_dir() {
-        Ok(d) => d,
-        Err(_) => return HookStatus::Ok,
+    let Some(home) = dirs::home_dir() else {
+        return HookStatus::Ok;
     };
+
+    status_for_home(&home)
+}
+
+fn status_for_home(home: &Path) -> HookStatus {
+    let claude_dir = home.join(CLAUDE_DIR);
     if !claude_dir.exists() {
         return HookStatus::Ok;
     }
 
-    // Check for new binary command in settings.json first
+    // Check for new binary command in Claude settings first. A Codex hook
+    // must not hide missing Claude hook coverage when Claude is installed.
     if binary_hook_registered(&claude_dir) {
         // If old script file still exists alongside new command, report Outdated
         // (migration not complete — user should run `rtk init -g` to clean up)
@@ -43,9 +48,12 @@ pub fn status() -> HookStatus {
         }
         return HookStatus::Ok;
     }
+    if binary_hook_partially_registered(&claude_dir) {
+        return HookStatus::Outdated;
+    }
 
     // Fall back to legacy script file check
-    let Some(hook_path) = hook_installed_path() else {
+    let Some(hook_path) = hook_installed_path_for_home(home) else {
         return HookStatus::Missing;
     };
     let Ok(content) = std::fs::read_to_string(&hook_path) else {
@@ -58,10 +66,88 @@ pub fn status() -> HookStatus {
     }
 }
 
-/// Check if the native binary command is registered in settings.json
+/// Check if the native binary command is registered in both Claude settings files.
+///
+/// Claude print/SDK paths can ignore the durable `settings.local.json` fallback.
+/// Treat one-file coverage as incomplete so `rtk gain` and diagnostics do not
+/// claim auto-rewrite is active when a host mode can silently skip PreToolUse.
 fn binary_hook_registered(claude_dir: &std::path::Path) -> bool {
-    let settings_path = claude_dir.join(SETTINGS_JSON);
-    let content = match std::fs::read_to_string(&settings_path) {
+    [SETTINGS_JSON, SETTINGS_LOCAL_JSON]
+        .iter()
+        .all(|file_name| {
+            hook_command_registered_in_json(&claude_dir.join(file_name), CLAUDE_HOOK_COMMAND)
+        })
+}
+
+fn binary_hook_partially_registered(claude_dir: &std::path::Path) -> bool {
+    [SETTINGS_JSON, SETTINGS_LOCAL_JSON]
+        .iter()
+        .any(|file_name| {
+            hook_command_registered_in_json(&claude_dir.join(file_name), CLAUDE_HOOK_COMMAND)
+        })
+}
+
+#[allow(dead_code)]
+fn codex_hook_registered(home: &Path) -> bool {
+    hook_command_registered_in_json(&home.join(CODEX_DIR).join(HOOKS_JSON), CODEX_HOOK_COMMAND)
+}
+
+fn split_hook_command(command: &str) -> Option<(&str, &str)> {
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+
+    let bytes = command.as_bytes();
+    if matches!(bytes.first(), Some(b'"' | b'\'')) {
+        let quote = bytes[0];
+        let end = bytes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, byte)| (*byte == quote).then_some(idx))?;
+        let program = &command[1..end];
+        let rest = command[end + 1..].trim();
+        return Some((program, rest));
+    }
+
+    let split_at = command.find(char::is_whitespace).unwrap_or(command.len());
+    let program = &command[..split_at];
+    let rest = command[split_at..].trim();
+    Some((program, rest))
+}
+
+fn hook_program_is_rtk(program: &str) -> bool {
+    let file_name = program
+        .trim_matches(|c| c == '"' || c == '\'')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+
+    matches!(file_name.as_str(), "rtk" | "rtk.exe")
+}
+
+fn hook_command_equivalent(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+
+    let Some((expected_program, expected_args)) = split_hook_command(expected) else {
+        return false;
+    };
+    if !hook_program_is_rtk(expected_program) {
+        return false;
+    }
+
+    let Some((actual_program, actual_args)) = split_hook_command(actual) else {
+        return false;
+    };
+    hook_program_is_rtk(actual_program) && actual_args.eq_ignore_ascii_case(expected_args)
+}
+
+fn hook_command_registered_in_json(path: &Path, command: &str) -> bool {
+    let content = match std::fs::read_to_string(path) {
         Ok(c) if !c.trim().is_empty() => c,
         _ => return false,
     };
@@ -77,12 +163,21 @@ fn binary_hook_registered(claude_dir: &std::path::Path) -> bool {
         Some(arr) => arr,
         None => return false,
     };
-    pre_tool_use
-        .iter()
-        .filter_map(|entry| entry.get("hooks")?.as_array())
-        .flatten()
-        .filter_map(|hook| hook.get("command")?.as_str())
-        .any(|cmd| cmd == CLAUDE_HOOK_COMMAND)
+    ["Bash", "Shell", "PowerShell"].iter().all(|matcher| {
+        pre_tool_use.iter().any(|entry| {
+            entry
+                .get("matcher")
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| m.eq_ignore_ascii_case(matcher))
+                && entry
+                    .get("hooks")
+                    .and_then(|h| h.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|hook| hook.get("command")?.as_str())
+                    .any(|cmd| hook_command_equivalent(cmd, command))
+        })
+    })
 }
 
 /// Check if the installed hook is missing or outdated, warn once per day.
@@ -133,8 +228,15 @@ pub fn parse_hook_version(content: &str) -> u8 {
 }
 
 fn hook_installed_path() -> Option<PathBuf> {
-    let claude_dir = resolve_claude_dir().ok()?;
-    let path = claude_dir.join(HOOKS_SUBDIR).join(REWRITE_HOOK_FILE);
+    let home = dirs::home_dir()?;
+    hook_installed_path_for_home(&home)
+}
+
+fn hook_installed_path_for_home(home: &Path) -> Option<PathBuf> {
+    let path = home
+        .join(CLAUDE_DIR)
+        .join(HOOKS_SUBDIR)
+        .join(REWRITE_HOOK_FILE);
     if path.exists() {
         Some(path)
     } else {
@@ -294,6 +396,123 @@ mod tests {
         )
         .unwrap();
         assert!(!other_integration_installed(tmp.path()));
+    }
+
+    fn complete_hook_json(command: &str) -> String {
+        serde_json::json!({
+            "hooks": {
+                PRE_TOOL_USE_KEY: [
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": command}]},
+                    {"matcher": "Shell", "hooks": [{"type": "command", "command": command}]},
+                    {"matcher": "PowerShell", "hooks": [{"type": "command", "command": command}]}
+                ]
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn test_binary_hook_registered_requires_both_settings_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let claude_dir = tmp.path().join(CLAUDE_DIR);
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join(SETTINGS_LOCAL_JSON),
+            complete_hook_json(CLAUDE_HOOK_COMMAND),
+        )
+        .unwrap();
+
+        assert!(!binary_hook_registered(&claude_dir));
+        assert!(binary_hook_partially_registered(&claude_dir));
+
+        std::fs::write(
+            claude_dir.join(SETTINGS_JSON),
+            complete_hook_json(CLAUDE_HOOK_COMMAND),
+        )
+        .unwrap();
+
+        assert!(binary_hook_registered(&claude_dir));
+    }
+
+    #[test]
+    fn test_binary_hook_registered_accepts_absolute_rtk_exe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let claude_dir = tmp.path().join(CLAUDE_DIR);
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let absolute = r#"C:\Users\Administrator\.local\bin\rtk.exe hook claude"#;
+        std::fs::write(claude_dir.join(SETTINGS_JSON), complete_hook_json(absolute)).unwrap();
+        std::fs::write(
+            claude_dir.join(SETTINGS_LOCAL_JSON),
+            complete_hook_json(absolute),
+        )
+        .unwrap();
+
+        assert!(binary_hook_registered(&claude_dir));
+    }
+
+    #[test]
+    fn test_codex_hook_registered_accepts_absolute_rtk_exe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let codex_dir = tmp.path().join(CODEX_DIR);
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join(HOOKS_JSON),
+            complete_hook_json(r#"C:\Users\Administrator\.local\bin\rtk.exe hook codex"#),
+        )
+        .unwrap();
+
+        assert!(codex_hook_registered(tmp.path()));
+    }
+
+    #[test]
+    fn test_binary_hook_registered_rejects_missing_matchers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let claude_dir = tmp.path().join(CLAUDE_DIR);
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join(SETTINGS_LOCAL_JSON),
+            r#"{
+              "hooks": {
+                "PreToolUse": [
+                  {"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        assert!(!binary_hook_registered(&claude_dir));
+    }
+
+    #[test]
+    fn test_codex_hook_does_not_mask_missing_claude_hook() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let claude_dir = tmp.path().join(CLAUDE_DIR);
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let codex_dir = tmp.path().join(CODEX_DIR);
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join(HOOKS_JSON),
+            complete_hook_json(CODEX_HOOK_COMMAND),
+        )
+        .unwrap();
+
+        assert!(codex_hook_registered(tmp.path()));
+        assert_eq!(status_for_home(tmp.path()), HookStatus::Missing);
+    }
+
+    #[test]
+    fn test_status_for_home_marks_local_only_claude_hook_outdated() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let claude_dir = tmp.path().join(CLAUDE_DIR);
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join(SETTINGS_LOCAL_JSON),
+            complete_hook_json(CLAUDE_HOOK_COMMAND),
+        )
+        .unwrap();
+
+        assert_eq!(status_for_home(tmp.path()), HookStatus::Outdated);
     }
 
     #[test]
