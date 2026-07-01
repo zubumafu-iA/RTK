@@ -184,7 +184,7 @@ mode = "failures"
 ## Documentation
 
 - **[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** - Résoudre les problèmes courants
-- **[INSTALL.md](INSTALL.md)** - Guide d'installation détaille
+- **[INSTALL.md](INSTALL.md)** - Guide d'installation détaillé
 - **[ARCHITECTURE.md](docs/contributing/ARCHITECTURE.md)** - Architecture technique
 
 ## Contribuer
