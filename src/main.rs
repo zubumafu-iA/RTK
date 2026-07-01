@@ -19,6 +19,7 @@ use cmds::jvm::{gradlew_cmd, mvn_cmd};
 use cmds::python::{mypy_cmd, pip_cmd, pytest_cmd, ruff_cmd, uv_cmd};
 use cmds::ruby::{rake_cmd, rspec_cmd, rubocop_cmd};
 use cmds::rust::{cargo_cmd, runner};
+use cmds::scala::bloop_cmd;
 use cmds::system::{
     deps, env_cmd, find_cmd, format_cmd, json_cmd, local_llm, log_cmd, ls, pipe_cmd, read, search,
     summary, tree, wc_cmd,
@@ -753,6 +754,12 @@ enum Commands {
         args: Vec<String>,
     },
 
+    /// Bloop (Scala build server) commands with compact output
+    Bloop {
+        #[command(subcommand)]
+        command: BloopCommands,
+    },
+
     /// Show hook rewrite audit metrics (requires RTK_HOOK_AUDIT=1)
     #[command(name = "hook-audit")]
     HookAudit {
@@ -1171,6 +1178,31 @@ enum GoCommands {
         args: Vec<String>,
     },
     /// Passthrough: runs any unsupported go subcommand directly
+    #[command(external_subcommand)]
+    Other(Vec<OsString>),
+}
+
+#[derive(Debug, Subcommand)]
+enum BloopCommands {
+    /// Run tests with compact output (per-suite tallies summarized, failures only)
+    Test {
+        /// Bloop project name plus any additional `bloop test` arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Compile with compact output (errors only)
+    Compile {
+        /// Bloop project name plus any additional `bloop compile` arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run application with noise-stripped output
+    Run {
+        /// Bloop project name plus any additional `bloop run` arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Passthrough: runs any unsupported bloop subcommand directly
     #[command(external_subcommand)]
     Other(Vec<OsString>),
 }
@@ -2268,6 +2300,13 @@ fn run_cli() -> Result<i32> {
 
         Commands::Mvn { args } => mvn_cmd::run(&args, cli.verbose)?,
 
+        Commands::Bloop { command } => match command {
+            BloopCommands::Test { args } => bloop_cmd::run_test(&args, cli.verbose)?,
+            BloopCommands::Compile { args } => bloop_cmd::run_compile(&args, cli.verbose)?,
+            BloopCommands::Run { args } => bloop_cmd::run_run(&args, cli.verbose)?,
+            BloopCommands::Other(args) => bloop_cmd::run_other(&args, cli.verbose)?,
+        },
+
         Commands::HookAudit { since } => {
             hooks::hook_audit_cmd::run(since, cli.verbose)?;
             0
@@ -2609,6 +2648,7 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Pip { .. }
             | Commands::Uv { .. }
             | Commands::Go { .. }
+            | Commands::Bloop { .. }
             | Commands::GolangciLint { .. }
             | Commands::Gt { .. }
     )
