@@ -347,7 +347,8 @@ On native Windows (cmd.exe / PowerShell), RTK filters work but the hook does not
 
 ```powershell
 # 1. Download and extract rtk-x86_64-pc-windows-msvc.zip from releases
-# 2. Add rtk.exe to your PATH
+#    — or: choco install rtk
+# 2. Add rtk.exe to your PATH (skip if installed via Chocolatey)
 # 3. Initialize (falls back to CLAUDE.md injection)
 rtk init -g
 # 4. Use rtk explicitly
