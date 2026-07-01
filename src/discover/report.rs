@@ -1,9 +1,10 @@
 //! Data types for reporting which commands RTK can and cannot optimize.
 
 use crate::hooks::constants::{
-    COPILOT_HOOK_FILE, CURSOR_DIR, GITHUB_DIR, HERMES_DIR, HERMES_PLUGINS_SUBDIR,
+    CLAUDE_DIR, COPILOT_HOOK_FILE, CURSOR_DIR, GITHUB_DIR, HERMES_DIR, HERMES_PLUGINS_SUBDIR,
     HERMES_PLUGIN_MANIFEST_FILE, HERMES_PLUGIN_NAME, HOOKS_SUBDIR, REWRITE_HOOK_FILE,
 };
+use crate::hooks::hook_check;
 use serde::Serialize;
 use std::path::Path;
 
@@ -50,6 +51,7 @@ pub struct UnsupportedEntry {
 
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AgentIntegrationStatus {
+    pub claude_hook_installed: bool,
     pub cursor_hook_installed: bool,
     pub hermes_plugin_installed: bool,
     pub copilot_hook_installed: bool,
@@ -69,6 +71,7 @@ impl AgentIntegrationStatus {
 
     fn detect_from_home(home: &Path) -> Self {
         Self {
+            claude_hook_installed: hook_check::claude_hook_registered_in(&home.join(CLAUDE_DIR)),
             cursor_hook_installed: home
                 .join(CURSOR_DIR)
                 .join(HOOKS_SUBDIR)
@@ -228,6 +231,10 @@ pub fn format_text(report: &DiscoverReport, limit: usize, verbose: bool) -> Stri
 }
 
 fn append_agent_notes(out: &mut String, status: AgentIntegrationStatus) {
+    if status.claude_hook_installed {
+        out.push_str("\nNote: Claude Code RTK hook is installed; Claude transcripts record pre-hook Bash commands, so missed-savings rows may include commands rewritten at execution time.\n");
+    }
+
     if status.cursor_hook_installed {
         out.push_str("\nNote: Cursor sessions are tracked via `rtk gain` (discover scans Claude Code only)\n");
     }
@@ -378,6 +385,7 @@ mod tests {
     fn test_format_json_includes_agent_status() {
         let mut report = make_report(0, 0);
         report.agent_status = AgentIntegrationStatus {
+            claude_hook_installed: true,
             cursor_hook_installed: true,
             hermes_plugin_installed: true,
             copilot_hook_installed: true,
@@ -386,6 +394,7 @@ mod tests {
         let output = format_json(&report);
         let json: serde_json::Value = serde_json::from_str(&output).unwrap();
 
+        assert_eq!(json["agent_status"]["claude_hook_installed"], true);
         assert_eq!(json["agent_status"]["cursor_hook_installed"], true);
         assert_eq!(json["agent_status"]["hermes_plugin_installed"], true);
         assert_eq!(json["agent_status"]["copilot_hook_installed"], true);
@@ -423,6 +432,32 @@ mod tests {
         assert!(
             output.contains("GitHub Copilot sessions are tracked via `rtk gain`"),
             "Expected Copilot note in output but got:\n{}",
+            output
+        );
+    }
+
+    #[test]
+    fn test_format_text_reports_claude_hook_detected() {
+        let mut report = make_report(1, 0);
+        report.supported = vec![SupportedEntry {
+            command: "git diff".to_string(),
+            count: 1,
+            rtk_equivalent: "rtk git diff",
+            category: "git",
+            estimated_savings_tokens: 100,
+            estimated_savings_pct: 80.0,
+            rtk_status: RtkStatus::Existing,
+        }];
+        report.agent_status = AgentIntegrationStatus {
+            claude_hook_installed: true,
+            ..AgentIntegrationStatus::default()
+        };
+
+        let output = format_text(&report, 10, false);
+
+        assert!(
+            output.contains("transcripts record pre-hook Bash commands"),
+            "Expected Claude hook transcript note in output but got:\n{}",
             output
         );
     }

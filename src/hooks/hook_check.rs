@@ -5,7 +5,7 @@ use super::constants::{
 };
 use super::init::resolve_claude_dir;
 use crate::core::constants::RTK_DATA_DIR;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const CURRENT_HOOK_VERSION: u8 = 3;
 const WARN_INTERVAL_SECS: u64 = 24 * 3600;
@@ -34,7 +34,7 @@ pub fn status() -> HookStatus {
     }
 
     // Check for new binary command in settings.json first
-    if binary_hook_registered(&claude_dir) {
+    if claude_hook_registered_in(&claude_dir) {
         // If old script file still exists alongside new command, report Outdated
         // (migration not complete — user should run `rtk init -g` to clean up)
         let old_hook = claude_dir.join(HOOKS_SUBDIR).join(REWRITE_HOOK_FILE);
@@ -58,8 +58,9 @@ pub fn status() -> HookStatus {
     }
 }
 
-/// Check if the native binary command is registered in settings.json
-fn binary_hook_registered(claude_dir: &std::path::Path) -> bool {
+/// Check if the native binary command, legacy script, or a wrapper script that
+/// invokes RTK is registered in settings.json.
+pub(crate) fn claude_hook_registered_in(claude_dir: &Path) -> bool {
     let settings_path = claude_dir.join(SETTINGS_JSON);
     let content = match std::fs::read_to_string(&settings_path) {
         Ok(c) if !c.trim().is_empty() => c,
@@ -82,7 +83,43 @@ fn binary_hook_registered(claude_dir: &std::path::Path) -> bool {
         .filter_map(|entry| entry.get("hooks")?.as_array())
         .flatten()
         .filter_map(|hook| hook.get("command")?.as_str())
-        .any(|cmd| cmd == CLAUDE_HOOK_COMMAND)
+        .any(command_registers_claude_hook)
+}
+
+fn command_registers_claude_hook(cmd: &str) -> bool {
+    cmd == CLAUDE_HOOK_COMMAND
+        || cmd.contains(REWRITE_HOOK_FILE)
+        || wrapper_invokes_claude_hook(cmd)
+}
+
+fn wrapper_invokes_claude_hook(cmd: &str) -> bool {
+    let tokens = crate::discover::lexer::shell_split(cmd);
+    let Some(path) = wrapper_script_path(&tokens) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 1_048_576 {
+        return false;
+    }
+    std::fs::read_to_string(path)
+        .map(|content| content.contains(CLAUDE_HOOK_COMMAND))
+        .unwrap_or(false)
+}
+
+fn wrapper_script_path(tokens: &[String]) -> Option<&Path> {
+    let first = tokens.first()?;
+    let candidate = match first.as_str() {
+        "bash" | "sh" | "zsh" => tokens.get(1)?,
+        _ => first,
+    };
+    let path = Path::new(candidate);
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 /// Check if the installed hook is missing or outdated, warn once per day.
@@ -315,5 +352,63 @@ mod tests {
             "Expected valid HookStatus variant, got {:?}",
             s
         );
+    }
+
+    #[test]
+    fn test_claude_hook_registered_detects_wrapper_script() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let claude_dir = tmp.path().join(CLAUDE_DIR);
+        let wrapper = claude_dir.join(HOOKS_SUBDIR).join("rtk-unified.sh");
+        std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        std::fs::write(
+            &wrapper,
+            format!("#!/usr/bin/env bash\nexec {} \"$@\"\n", CLAUDE_HOOK_COMMAND),
+        )
+        .unwrap();
+        std::fs::write(
+            claude_dir.join(SETTINGS_JSON),
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{
+                            "type": "command",
+                            "command": wrapper.to_string_lossy()
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(claude_hook_registered_in(&claude_dir));
+    }
+
+    #[test]
+    fn test_claude_hook_registered_detects_shell_wrapper_script() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let claude_dir = tmp.path().join(CLAUDE_DIR);
+        let wrapper = claude_dir.join(HOOKS_SUBDIR).join("rtk-unified.sh");
+        std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        std::fs::write(&wrapper, format!("{} \"$@\"\n", CLAUDE_HOOK_COMMAND)).unwrap();
+        std::fs::write(
+            claude_dir.join(SETTINGS_JSON),
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{
+                            "type": "command",
+                            "command": format!("bash {}", wrapper.display())
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(claude_hook_registered_in(&claude_dir));
     }
 }
