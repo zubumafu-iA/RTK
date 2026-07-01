@@ -339,7 +339,18 @@ enum PayloadAction {
     Ignore,
 }
 
-fn process_claude_payload(v: &Value) -> PayloadAction {
+/// Which agent flavour is consuming the shared PreToolUse engine.
+#[derive(Clone, Copy)]
+enum PreToolUseFlavor {
+    /// Claude Code: emit `permissionDecision: "allow"` only when an explicit
+    /// allow rule matched; otherwise leave it absent (default ask).
+    Claude,
+    /// Kimi Code CLI: the hook contract denies the original command and
+    /// provides `updatedInput` as the suggested RTK rewrite.
+    Kimi,
+}
+
+fn process_pretooluse_payload(v: &Value, flavor: PreToolUseFlavor) -> PayloadAction {
     let cmd = match v
         .pointer("/tool_input/command")
         .and_then(|c| c.as_str())
@@ -380,11 +391,20 @@ fn process_claude_payload(v: &Value) -> PayloadAction {
         "updatedInput": updated_input
     });
 
-    if allow {
-        hook_output
-            .as_object_mut()
-            .unwrap()
-            .insert("permissionDecision".into(), json!("allow"));
+    match flavor {
+        PreToolUseFlavor::Claude if allow => {
+            hook_output
+                .as_object_mut()
+                .unwrap()
+                .insert("permissionDecision".into(), json!("allow"));
+        }
+        PreToolUseFlavor::Kimi => {
+            hook_output
+                .as_object_mut()
+                .unwrap()
+                .insert("permissionDecision".into(), json!("deny"));
+        }
+        _ => {}
     }
 
     PayloadAction::Rewrite {
@@ -411,7 +431,7 @@ pub fn run_claude() -> Result<()> {
         }
     };
 
-    match process_claude_payload(&v) {
+    match process_pretooluse_payload(&v, PreToolUseFlavor::Claude) {
         PayloadAction::Rewrite {
             cmd,
             rewritten,
@@ -432,7 +452,54 @@ pub fn run_claude() -> Result<()> {
 #[cfg(test)]
 fn run_claude_inner(input: &str) -> Option<String> {
     let v: Value = serde_json::from_str(input).ok()?;
-    match process_claude_payload(&v) {
+    match process_pretooluse_payload(&v, PreToolUseFlavor::Claude) {
+        PayloadAction::Rewrite { output, .. } => Some(output.to_string()),
+        _ => None,
+    }
+}
+
+/// Run the Kimi Code CLI PreToolUse hook natively.
+///
+/// The Kimi protocol is identical to Claude's for PreToolUse, so we reuse the
+/// shared engine and emit the same `hookSpecificOutput` shape.
+pub fn run_kimi() -> Result<()> {
+    let input = read_stdin_limited()?;
+
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(());
+    }
+
+    let v: Value = match serde_json::from_str(input) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "[rtk hook] Failed to parse JSON input: {e}");
+            return Ok(());
+        }
+    };
+
+    match process_pretooluse_payload(&v, PreToolUseFlavor::Kimi) {
+        PayloadAction::Rewrite {
+            cmd,
+            rewritten,
+            output,
+        } => {
+            audit_log("rewrite", &cmd, &rewritten);
+            let _ = writeln!(io::stdout(), "{output}");
+        }
+        PayloadAction::Skip { reason, cmd } => {
+            audit_log(reason, &cmd, "");
+        }
+        PayloadAction::Ignore => {}
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+fn run_kimi_inner(input: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(input).ok()?;
+    match process_pretooluse_payload(&v, PreToolUseFlavor::Kimi) {
         PayloadAction::Rewrite { output, .. } => Some(output.to_string()),
         _ => None,
     }
@@ -1030,6 +1097,74 @@ mod tests {
     fn test_claude_no_tool_input_passthrough() {
         let input = json!({ "tool_name": "Bash" }).to_string();
         assert!(run_claude_inner(&input).is_none());
+    }
+
+    // --- Kimi handler ---
+
+    fn kimi_input(cmd: &str) -> String {
+        json!({
+            "session_id": "test-session",
+            "cwd": "/tmp/rtk-test",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn test_kimi_rewrite_git_status() {
+        let result = run_kimi_inner(&kimi_input("git status")).unwrap();
+        let v: Value = serde_json::from_str(&result).unwrap();
+        let cmd = v
+            .pointer("/hookSpecificOutput/updatedInput/command")
+            .and_then(|c| c.as_str())
+            .unwrap();
+        assert_eq!(cmd, "rtk git status");
+    }
+
+    #[test]
+    fn test_kimi_passthrough_unsupported() {
+        assert!(run_kimi_inner(&kimi_input("htop")).is_none());
+    }
+
+    #[test]
+    fn test_kimi_env_prefix_preserved() {
+        let result = run_kimi_inner(&kimi_input("RUST_LOG=debug cargo test")).unwrap();
+        let v: Value = serde_json::from_str(&result).unwrap();
+        let cmd = v
+            .pointer("/hookSpecificOutput/updatedInput/command")
+            .and_then(|c| c.as_str())
+            .unwrap();
+        assert_eq!(cmd, "RUST_LOG=debug rtk cargo test");
+    }
+
+    #[test]
+    fn test_kimi_compound_command() {
+        let result = run_kimi_inner(&kimi_input("git add . && cargo test")).unwrap();
+        let v: Value = serde_json::from_str(&result).unwrap();
+        let cmd = v
+            .pointer("/hookSpecificOutput/updatedInput/command")
+            .and_then(|c| c.as_str())
+            .unwrap();
+        assert_eq!(cmd, "rtk git add . && rtk cargo test");
+    }
+
+    #[test]
+    fn test_kimi_substitution_not_rewritten() {
+        assert!(run_kimi_inner(&kimi_input("git status $(rm -rf /tmp/x)")).is_none());
+        assert!(run_kimi_inner(&kimi_input("git status `rm -rf /tmp/x`")).is_none());
+    }
+
+    #[test]
+    fn test_kimi_permission_decision_is_deny() {
+        // Kimi denies the original command and provides updatedInput as the
+        // suggested RTK rewrite.
+        let result = run_kimi_inner(&kimi_input("git status")).unwrap();
+        let v: Value = serde_json::from_str(&result).unwrap();
+        let hook = &v["hookSpecificOutput"];
+        assert_eq!(hook["permissionDecision"], "deny");
+        assert_eq!(hook["permissionDecisionReason"], "RTK auto-rewrite");
     }
 
     // --- Cursor handler ---

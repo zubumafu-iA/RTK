@@ -39,3 +39,8 @@ pub const HERMES_PLUGINS_SUBDIR: &str = "plugins";
 pub const HERMES_PLUGIN_NAME: &str = "rtk-rewrite";
 pub const HERMES_PLUGIN_INIT_FILE: &str = "__init__.py";
 pub const HERMES_PLUGIN_MANIFEST_FILE: &str = "plugin.yaml";
+
+pub const KIMI_DIR: &str = ".kimi-code";
+pub const KIMI_CONFIG_FILE: &str = "config.toml";
+pub const KIMI_HOOK_COMMAND: &str = "rtk hook kimi";
+pub const KIMI_INSTRUCTIONS_FILE: &str = "instructions.md";

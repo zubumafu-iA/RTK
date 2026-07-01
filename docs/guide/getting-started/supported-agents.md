@@ -1,6 +1,6 @@
 ---
 title: Supported Agents
-description: How to integrate RTK with Claude Code, Cursor, Copilot, Cline, Windsurf, Codex, OpenCode, Hermes, Kilo Code, and Antigravity
+description: How to integrate RTK with Claude Code, Cursor, Copilot, Cline, Windsurf, Codex, OpenCode, Hermes, Kilo Code, Antigravity, and Kimi Code CLI
 sidebar:
   order: 3
 ---
@@ -42,6 +42,7 @@ Agent runs "cargo test"
 | Codex CLI | AGENTS.md instructions | N/A |
 | Kilo Code | Rules file (prompt-level) | N/A |
 | Google Antigravity | Rules file (prompt-level) | N/A |
+| Kimi Code CLI | Shell hook (`PreToolUse`) | Yes |
 | Mistral Vibe | Planned ([#800](https://github.com/rtk-ai/rtk/issues/800)) | Pending upstream |
 
 ## Installation by agent
@@ -136,6 +137,31 @@ rtk init --agent hermes
 Creates `~/.hermes/plugins/rtk-rewrite/` and enables it through `plugins.enabled` in the Hermes config. Hermes loads Python plugins, so the plugin entrypoint is Python, but it is only a thin adapter. It mutates the Hermes `terminal` tool `command` before execution and delegates all rewrite decisions to Rust through `rtk rewrite`. The repository source and tests for that adapter live in `hooks/hermes/`; only installed runtime files use the `~/.hermes/plugins/rtk-rewrite/` path.
 
 The plugin fails open. If `rtk` is missing at load time, the hook is not registered. If `rtk rewrite` errors, the tool is not `terminal`, the payload has no string `command`, or the plugin raises an exception, Hermes runs the original command unchanged. The same `rtk rewrite` limitations apply: already-prefixed `rtk` commands, compound shell commands, heredocs, and commands without filters are not rewritten.
+
+### Kimi Code CLI
+
+```bash
+rtk init --global --agent kimi
+```
+
+Kimi Code CLI uses the same `PreToolUse` lifecycle event as Claude Code. The hook is registered in `~/.kimi-code/config.toml`:
+
+```toml
+[hooks]
+PreToolUse = [
+  { matcher = "Bash", type = "command", command = "rtk hook kimi" }
+]
+```
+
+RTK also writes `~/.kimi-code/RTK.md` and adds an `@RTK.md` reference to `~/.kimi-code/instructions.md`. On each Bash tool call Kimi sends the PreToolUse JSON to `rtk hook kimi`; the hook denies the original command and returns `updatedInput` with the RTK-rewritten version.
+
+Restart Kimi Code CLI after installation.
+
+Uninstall:
+
+```bash
+rtk init --uninstall --global --agent kimi
+```
 
 ### Cline / Roo Code
 
